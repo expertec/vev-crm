@@ -17,6 +17,7 @@ import sharp from 'sharp';
 import { createHash, randomUUID } from 'node:crypto';
 import { Timestamp } from 'firebase-admin/firestore';
 import CapiParamBuilder from 'capi-param-builder-nodejs';
+import { createMetaSampleSentTracker } from './services/metaSampleSent.js';
 
 dotenv.config();
 
@@ -2263,6 +2264,7 @@ async function postMetaConversionEvent({
   userData = {},
   customData = {},
   requestContext = {},
+  timeoutMs = 0,
 } = {}) {
   const config = getMetaCapiConfig();
   if (!config.enabled || !config.datasetId || !config.accessToken) {
@@ -2309,6 +2311,7 @@ async function postMetaConversionEvent({
 
   const response = await fetch(url, {
     method: 'POST',
+    ...(timeoutMs > 0 ? { signal: AbortSignal.timeout(timeoutMs) } : {}),
     headers: {
       'Content-Type': 'application/json',
     },
@@ -5432,6 +5435,29 @@ app.get('/api/web/ai-sample/:publicCode', async (req, res) => {
   }
 });
 
+const metaSampleSentTracker = createMetaSampleSentTracker({
+  db,
+  postEvent: event => postMetaConversionEvent({ ...event, timeoutMs: 10_000 }),
+  buildEventData: async ({ negocioId, negocio, source }) => {
+    const leadCtx = await resolveLeadByIdentity({ leadId: negocio.leadId, phone: negocio.leadPhone });
+    const lead = leadCtx?.leadRef ? (await leadCtx.leadRef.get()).data() || {} : {};
+    return {
+      userData: buildMetaUserData({
+        leadId: leadCtx?.leadId || negocio.leadId,
+        phone: leadCtx?.phoneDigits || negocio.leadPhone,
+        email: negocio.contactEmail || '',
+        name: lead.nombre || '',
+      }),
+      customData: compactMetaCustomData({
+        source, lead_id: leadCtx?.leadId || negocio.leadId,
+        negocio_id: negocioId, slug: negocio.slug,
+        sample_flow_mode: 'ai', channel: 'whatsapp_crm',
+        ...buildLeadMetaAttributionCustomData(lead),
+      }),
+    };
+  },
+});
+
 async function deliverAiSample(negocio) {
   const currentJob = (await db.collection('Negocios').doc(negocio.id).get()).data()?.aiSampleJob;
   if (currentJob?.id !== negocio.aiSampleJob?.id || currentJob?.state !== 'sending') throw new Error('La entrega de esta muestra no está autorizada.');
@@ -5458,9 +5484,15 @@ async function deliverAiSample(negocio) {
       message: sampleUrl,
     });
     const sentAt = new Date();
-    await db.collection('Negocios').doc(negocio.id).set({ status: 'Web enviada', aiSampleLastSentHash: negocio.schema.aiPage.inputHash, siteSentAt: sentAt, sampleLinkSentAt: sentAt, sampleLinkSentUrl: sampleUrl, updatedAt: sentAt }, { merge: true });
+    await metaSampleSentTracker.recordDelivery({
+      negocioRef: db.collection('Negocios').doc(negocio.id),
+      inputHash: negocio.schema.aiPage.inputHash, sampleUrl, sentAt,
+      source: negocio.source || 'ai_sample_delivery',
+    });
     await leadCtx.leadRef.set({ sampleLinkSentAt: sentAt, sampleLinkSentUrl: sampleUrl, webLinkSentAt: sentAt, etiquetas: admin.firestore.FieldValue.arrayUnion('MuestraLista', 'WebLinkSent', 'SampleLinkSent') }, { merge: true }).catch((error) => console.warn('[ai-sample] estado del contacto:', error?.message));
   }
+  await metaSampleSentTracker.send(db.collection('Negocios').doc(negocio.id))
+    .catch(error => console.warn('[meta-capi/sample-sent] envío pendiente:', error?.message || error));
   if (negocio.source === 'whatsapp_sample_agent') {
     await leadCtx.leadRef.update({ 'sampleAgent.enabled': false, 'sampleAgent.status': 'completed', 'sampleAgent.updatedAt': new Date() });
   }
@@ -10437,6 +10469,7 @@ cron.schedule('*/30 * * * * *', () => {
 });
 
 cron.schedule('* * * * *', () => {
+  metaSampleSentTracker.retryPending().catch(err => console.warn('[meta-capi/sample-sent] reintentos:', err.message));
   welcomeRecovery.tick().catch(err => console.warn('[welcome-recovery]', err.message));
   closingAgent.tick().catch(err => console.warn('[closing-agent]', err.message));
   closingFulfillment.tick().catch(err => console.warn('[closing-fulfillment]', err.message));
