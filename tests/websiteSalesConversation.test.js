@@ -32,8 +32,25 @@ test('no envía Premium después de un ok; lo ofrece por interés explícito des
 test('rechazo y contratación no disparan ejemplos aunque los datos estén completos', () => {
   const sales = { contactName: 'Ana', activity: 'Florería', objective: 'Vender' };
   assert.equal(turn(sales, { stop: true }).action, 'pause');
-  assert.equal(turn(sales, { needsHuman: true }).action, 'handoff');
-  assert.deepEqual(turn(sales, { needsHuman: true }).messages, []);
+  assert.equal(turn(sales, { needsHuman: true, handoffReason: 'purchase' }).action, 'handoff');
+  assert.deepEqual(turn(sales, { needsHuman: true, handoffReason: 'purchase' }).messages, []);
+});
+test('el objetivo de Adrián no se deriva por un flag sin motivo o una función por confirmar', () => {
+  for (const handoffReason of [undefined, 'none', 'unverified_capability', 'unverified_terms']) {
+    const result = turn({ contactName: 'Adrian', activity: 'Impermeabilizantes para casa' }, {
+      objective: 'Quisiera tener un catálogo en línea y poder subir productos.',
+      needsHuman: true, handoffReason, reply: 'Te paso con una persona del equipo para continuar con tu solicitud.',
+    });
+    assert.equal(result.action, 'ask');
+    assert.equal(result.sales.basicExamplesSent, true);
+    assert.match(result.messages.join('\n'), /Adrian.*aquí/);
+    assert.match(result.messages.join('\n'), /crumamultiservicios/);
+    assert.doesNotMatch(result.reply, /persona del equipo/);
+  }
+});
+test('petición de asesor se respeta antes de ejemplos y dudas no confirmadas pueden derivarse después', () => {
+  assert.equal(turn({}, { needsHuman: true, handoffReason: 'explicit_human' }).action, 'handoff');
+  assert.equal(turn({ basicExamplesSent: true }, { needsHuman: true, handoffReason: 'unverified_capability' }).action, 'handoff');
 });
 test('el modelo recibe información de la agencia y el anuncio, sin paquetes antiguos', async () => {
   const result = await extractWebsiteSalesTurn({ sales: { contactName: 'Ana' }, text: '¿Dónde están?' }, async (_path, body) => {
@@ -41,6 +58,7 @@ test('el modelo recibe información de la agencia y el anuncio, sin paquetes ant
     assert.match(body.instructions, /Correos corporativos ilimitados/);
     assert.match(body.instructions, /No generes ni ofrezcas muestras/);
     assert.match(body.instructions, /no reiniciar el plazo/);
+    assert.match(body.instructions, /Quisiera tener un catálogo en línea y poder subir productos/);
     return { output_text: JSON.stringify({ contactName: '', companyName: '', activity: '', objective: '', reply: 'Estamos en Ciudad Mante y atendemos todo México.', wantsPremium: false, needsHuman: false, stop: false }) };
   });
   assert.equal(result.contactName, 'Ana');

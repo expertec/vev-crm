@@ -319,7 +319,7 @@ export function createSampleConversationAgent({ db, send, generate, extract = ex
             ? { ...(agent.sales || {}), reply: acknowledgement }
             : /\b(?:no me (?:escribas|env[ií]es)|cancelar|cancela|detente|pausa)\b/i.test(text)
             ? { stop: true }
-            : /hablar con (?:una persona|un humano|un asesor)/i.test(text) ? { needsHuman: true }
+            : /hablar con (?:una persona|un humano|un asesor)/i.test(text) ? { needsHuman: true, handoffReason: 'explicit_human' }
             : await extractSales({ sales: agent.sales || {}, history: agent.history || [], conversationContext, text, failedAudio });
           turn = buildWebsiteSalesTurn({ agent, decision, images, batchKey, audioOptions });
           if (failedAudio && !text) turn = { ...turn, sales: agent.sales || {}, reply: acknowledgement, messages: [], audioMoment: '' };

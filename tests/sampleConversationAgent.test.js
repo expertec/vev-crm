@@ -3,7 +3,42 @@ import assert from 'node:assert/strict';
 import { createSampleConversationAgent, createSampleConversationContextLoader, normalizeConversationBrief, missingBriefQuestion, isExplicitSampleConfirmation, sampleInputFromConversation, extractConversationBrief, interpretSampleApproval, agentCanReply, briefSummary } from '../services/sampleConversationAgent.js';
 import { shouldBlockSequenceByLeadContext } from '../utils/sequenceTriggerGuards.js';
 import { isWebsiteCampaignIntro } from '../utils/websiteCampaignContext.js';
-import { WEBSITE_SALES_MODE, WEBSITE_WELCOME } from '../services/websiteSalesConversation.js';
+import { WEBSITE_SALES_MODE, WEBSITE_WELCOME, extractWebsiteSalesTurn } from '../services/websiteSalesConversation.js';
+
+test('audio de Adrián se transcribe, conserva el objetivo y envía Básico sin pausar por subir productos', async () => {
+  const transcript = 'Quisiera tener un catálogo en línea y poder subir productos.';
+  let transcriptions = 0;
+  const s = setup(async () => { throw Error('No debe recopilar una muestra'); }, async () => {
+    transcriptions++;
+    return transcript;
+  }, { extractSales: params => extractWebsiteSalesTurn(params, async (_resource, body) => {
+    const input = JSON.parse(body.input[0].content[0].text);
+    assert.equal(input.text, transcript);
+    assert.equal(input.sales.contactName, 'Adrian');
+    // Reproduce the erroneous model decision from the exported conversation.
+    return { output_text: JSON.stringify({ contactName: 'Adrian', companyName: '', activity: 'Impermeabilizantes para casa', objective: transcript,
+      reply: 'Te paso con una persona del equipo para continuar con tu solicitud.', needsHuman: true, handoffReason: 'unverified_capability', wantsPremium: false, stop: false }) };
+  }) });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': { contactName: 'Adrian', activity: 'Impermeabilizantes para casa' },
+    'sampleAgent.history': [{ role: 'customer', text: 'Con Adrian' }, { role: 'assistant', text: '¿Qué te gustaría lograr con tu web, Adrian?' }] });
+  const audio = { mediaType: 'audio', mediaUrl: 'https://example.com/adrian.ogg' };
+  await s.receive('', 'adrian-audio', audio);
+  const lead = (await s.leadRef.get()).data();
+  assert.equal(lead.nombre, 'Adrian');
+  assert.equal(lead.sampleAgent.sales.objective, transcript);
+  assert.equal(lead.sampleAgent.enabled, true);
+  assert.equal(lead.sampleAgent.status, 'collecting');
+  assert.equal(lead.sampleAgent.sales.basicExamplesSent, true);
+  assert.equal(s.replies.length, 3);
+  assert.match(s.replies.join('\n'), /crumamultiservicios/);
+  assert.doesNotMatch(s.replies.join('\n'), /persona del equipo|Premium|ripesa/);
+  const inbox = await s.leadRef.collection('sampleAgentInbox').get();
+  assert.equal(inbox.docs[0].data().transcription, transcript);
+  await s.receive('', 'adrian-audio', audio);
+  assert.equal(transcriptions, 1);
+  assert.equal(s.replies.length, 3);
+  assert.deepEqual(s.errors, []);
+});
 
 test('nueva campaña guarda nombre, presenta Básico primero y nunca genera una muestra', async () => {
   let step = 0;
@@ -100,7 +135,7 @@ test('un audio ilegible no adelanta ejemplos ni cambia el nombre de la nueva cam
 });
 
 test('contratación en nueva campaña pausa automatización y deja aviso para atención humana', async () => {
-  const s = setup(async () => { throw Error('No debe recopilar una muestra'); }, undefined, { extractSales: async () => ({ needsHuman: true }) });
+  const s = setup(async () => { throw Error('No debe recopilar una muestra'); }, undefined, { extractSales: async () => ({ needsHuman: true, handoffReason: 'purchase' }) });
   await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE });
   await s.receive('Quiero contratar, ¿dónde pago?', 'sales-human');
   const lead = (await s.leadRef.get()).data();
