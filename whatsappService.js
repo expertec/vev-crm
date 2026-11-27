@@ -18,6 +18,7 @@ import admin from 'firebase-admin';
 import { randomUUID } from 'node:crypto';
 import { isWebsiteCampaignTrigger } from './utils/websiteCampaignContext.js';
 import { WEBSITE_SALES_MODE } from './services/websiteSalesConversation.js';
+import { createWhatsAppPresence, attachWhatsAppPresence } from './services/whatsappPresence.js';
 import { canAutoStartSampleAgent, isWebsiteInquiry } from './services/sampleCampaignAgent.js';
 import { isLeadArchived, restoreArchivedLeadOnInbound } from './services/leadArchive.js';
 import { db } from './firebaseAdmin.js';
@@ -150,6 +151,8 @@ function assertConnectedWhatsAppSock() {
   }
   return sock;
 }
+
+const withWhatsAppPresence = createWhatsAppPresence({ getSocket: getWhatsAppSock });
 
 async function sendWhatsAppMessage(jid, content, options = {}) {
   const sock = assertConnectedWhatsAppSock();
@@ -1253,6 +1256,7 @@ export async function connectToWhatsApp() {
     });
     const generation = ++socketGeneration;
     whatsappSock = sock;
+    attachWhatsAppPresence(sock, withWhatsAppPresence);
     let pairingRestartPending = false;
 
     // ── eventos de conexión
@@ -3543,31 +3547,33 @@ export async function sendAudioMessage(phoneOrJid, audioSrc, {
       ? { ...audioSrc, url: unwrapAudioPlaybackUrl(audioSrc.url) }
       : audioSrc);
 
-  const prepared = await prepareAudioPayload(normalizedAudioSrc, !!ptt);
-  if (!prepared?.audioPayload) throw new Error('Fuente de audio inválida');
+  return withWhatsAppPresence(jid, 'recording', async () => {
+    const prepared = await prepareAudioPayload(normalizedAudioSrc, !!ptt);
+    if (!prepared?.audioPayload) throw new Error('Fuente de audio inválida');
 
-  const message = {
-    audio: prepared.audioPayload,
-    mimetype: prepared.finalMime,
-    ptt: !!ptt,
-    ...(forwarded ? { contextInfo: { isForwarded: true, forwardingScore: 5 } } : {})
-  };
-  if (Number.isFinite(seconds)) {
-    message.seconds = Math.max(1, Math.round(seconds));
-  }
-
-  const options = { timeoutMs: 120_000 };
-  if (quoted) options.quoted = quoted;
-
-  try {
-    return await sendWhatsAppMessage(jid, message, options);
-  } finally {
-    for (const filePath of prepared.cleanup || []) {
-      try {
-        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
-      } catch {}
+    const message = {
+      audio: prepared.audioPayload,
+      mimetype: prepared.finalMime,
+      ptt: !!ptt,
+      ...(forwarded ? { contextInfo: { isForwarded: true, forwardingScore: 5 } } : {})
+    };
+    if (Number.isFinite(seconds)) {
+      message.seconds = Math.max(1, Math.round(seconds));
     }
-  }
+
+    const options = { timeoutMs: 120_000 };
+    if (quoted) options.quoted = quoted;
+
+    try {
+      return await sendWhatsAppMessage(jid, message, options);
+    } finally {
+      for (const filePath of prepared.cleanup || []) {
+        try {
+          if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        } catch {}
+      }
+    }
+  });
 }
 
 export async function sendClipMessage(phone, clipUrl) {
