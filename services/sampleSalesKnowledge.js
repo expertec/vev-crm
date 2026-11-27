@@ -1,9 +1,10 @@
+import { WEBSITE_CAMPAIGN } from './websiteSalesConversation.js';
 // Offer for the WhatsApp campaign. Keep it separate from the public website catalog.
 export const SAMPLE_CAMPAIGN_OFFER = Object.freeze({
   product: 'Página web para negocio',
-  price: '$990 MXN al año',
-  included: [],
+  ...WEBSITE_CAMPAIGN,
   rules: [
+    ...WEBSITE_CAMPAIGN.rules,
     'Este es el precio de la campaña de WhatsApp; no sustituirlo por el del catálogo general.',
     'Responder primero la duda comercial del cliente y después hacer como máximo una pregunta breve para avanzar.',
     'No prometer primera posición en Google, resultados de ventas, publicidad incluida ni prestaciones que no figuren en included.',

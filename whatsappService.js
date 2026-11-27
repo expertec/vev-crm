@@ -17,6 +17,7 @@ import axios from 'axios';
 import admin from 'firebase-admin';
 import { randomUUID } from 'node:crypto';
 import { isWebsiteCampaignTrigger } from './utils/websiteCampaignContext.js';
+import { WEBSITE_SALES_MODE } from './services/websiteSalesConversation.js';
 import { canAutoStartSampleAgent, isWebsiteInquiry } from './services/sampleCampaignAgent.js';
 import { isLeadArchived, restoreArchivedLeadOnInbound } from './services/leadArchive.js';
 import { db } from './firebaseAdmin.js';
@@ -64,10 +65,7 @@ let whatsappLeadConversionTracker = null;
 let sampleConversationHandler = null;
 let closingConversationHandler = null;
 export function setClosingConversationHandler(handler) { closingConversationHandler = handler; }
-let sampleCampaignActivator = null;
-
-export function setSampleConversationHandler(handler, { activate } = {}) {
-  sampleCampaignActivator = typeof activate === 'function' ? activate : null;
+export function setSampleConversationHandler(handler) {
   sampleConversationHandler = typeof handler === 'function' ? handler : null;
 }
 
@@ -1719,7 +1717,7 @@ export async function connectToWhatsApp() {
                     ...(!currentSnap.exists ? { ...buildNewInboundLeadSalesBrainDefaults(), fecha_creacion: inboundAt, estado: 'nuevo', unreadCount: 1 } : {}),
                     ...leadPayload, nombre: current.nombre || leadPayload.nombre,
                     etiquetas: FieldValue.arrayUnion(...baseEtiquetas, 'MuestraChatIA'),
-                    sampleAgent: { enabled: true, version: randomUUID(), status: 'collecting', history: [], images: [], brief: {}, confirmationHash: '', source: 'campaign_context', updatedAt: inboundAt },
+                    sampleAgent: { enabled: true, mode: WEBSITE_SALES_MODE, sales: {}, version: randomUUID(), status: 'collecting', history: [], images: [], brief: {}, confirmationHash: '', source: 'campaign_context', updatedAt: inboundAt },
                   }, { merge: true });
                   return true;
                 });
@@ -2193,7 +2191,7 @@ export async function connectToWhatsApp() {
               : {}),
           };
 
-          // Website inquiries go straight to the sample agent before any welcome sequence.
+          // New website inquiries use the sales conversation before any welcome sequence.
           let startSampleAgent = false;
           if (sampleConversationHandler && cfg.sampleAgentCampaignEnabled !== false && hasReachableTarget && canAutoStartSampleAgent(existingLeadData || {})) {
             try {
@@ -2213,7 +2211,7 @@ export async function connectToWhatsApp() {
                 nombre: current.nombre || baseLead.nombre,
                 source: shouldTreatAsMetaAdInbound ? baseLead.source : current.source || baseLead.source,
                 etiquetas: FieldValue.arrayUnion(...etiquetaUnion, 'MuestraChatIA'),
-                sampleAgent: { enabled: true, version: randomUUID(), status: 'collecting', history: [], images: [], brief: {}, confirmationHash: '', source: 'website_inquiry', updatedAt: inboundAt },
+                sampleAgent: { enabled: true, mode: WEBSITE_SALES_MODE, sales: {}, version: randomUUID(), status: 'collecting', history: [], images: [], brief: {}, confirmationHash: '', source: 'website_inquiry', updatedAt: inboundAt },
               }, { merge: true });
               return true;
             });
@@ -2223,8 +2221,7 @@ export async function connectToWhatsApp() {
               await leadRef.update(buildLeadLastMessagePatch(msgData, { incrementUnread: true }));
               if (shouldTreatAsMetaAdInbound) void trackWhatsappLeadConversionOnce({ leadId, leadPhone: normNum });
               await cancelAllSequences(leadId);
-              if (leadSnap.exists && sampleCampaignActivator) await sampleCampaignActivator(leadId);
-              else await sampleConversationHandler({ leadRef, message: msgData, messageId });
+              await sampleConversationHandler({ leadRef, message: msgData, messageId });
               console.log('[sample-campaign] consulta web atendida por agente:', leadId);
               continue;
             }

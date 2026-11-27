@@ -4,6 +4,7 @@ import { SAMPLE_CAMPAIGN_OFFER } from './sampleSalesKnowledge.js';
 import { SAMPLE_AUDIO_MOMENTS } from './sampleAgentAudioLibrary.js';
 import { compactSampleContext, sampleVisionIndexes, mergeSampleImages, canDeferExtraSamplePhotos, deferExtraSamplePhotos, recoverSampleVisionCache } from './sampleAgentContext.js';
 import { isWebsiteCampaignIntro } from '../utils/websiteCampaignContext.js';
+import { WEBSITE_SALES_MODE, buildWebsiteSalesTurn, extractWebsiteSalesTurn } from './websiteSalesConversation.js';
 
 const clean = (value, limit = 1000) => String(value || '').trim().slice(0, limit);
 const fingerprint = (value) => createHash('sha256').update(JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
@@ -202,7 +203,7 @@ export function createSampleConversationContextLoader({ transcribe }) {
 }
 
 // Durable inbox + lease. Persist first, then answer one quiet batch rather than each fragment.
-export function createSampleConversationAgent({ db, send, generate, extract = extractConversationBrief, interpretApproval = interpretSampleApproval, transcribe, sendFlowAudio, sendPackage, onWelcomeSent = async () => {}, onInbound = async () => {}, loadAudioOptions = async () => [], loadConversationContext = async () => [], loadSalesKnowledge = async () => SAMPLE_CAMPAIGN_OFFER, debounceMs = 4000, imageDebounceMs = debounceMs ? Math.max(debounceMs, 8000) : 0, now = Date.now, logger = console }) {
+export function createSampleConversationAgent({ db, send, generate, extract = extractConversationBrief, extractSales = extractWebsiteSalesTurn, interpretApproval = interpretSampleApproval, transcribe, sendFlowAudio, sendPackage, onWelcomeSent = async () => {}, onInbound = async () => {}, loadAudioOptions = async () => [], loadConversationContext = async () => [], loadSalesKnowledge = async () => SAMPLE_CAMPAIGN_OFFER, debounceMs = 4000, imageDebounceMs = debounceMs ? Math.max(debounceMs, 8000) : 0, now = Date.now, logger = console }) {
   const timers = new Map();
   let resuming = false;
   let legacyCursor = null;
@@ -310,7 +311,19 @@ export function createSampleConversationAgent({ db, send, generate, extract = ex
         const currentHash = fingerprint(agent.brief || {});
         let decision;
         let approved = false;
-        if (/\b(?:no me (?:escribas|env[ií]es)|cancelar|cancela|detener|detente|pausar|pausa|hablar con (?:una persona|un humano|un asesor))\b/i.test(text)) {
+        if (agent.mode === WEBSITE_SALES_MODE) {
+          try { audioOptions = (await loadAudioOptions()).filter(audio => !agent.audioMomentsSent?.includes(audio.moment)); }
+          catch (error) { logger.warn('[website-sales] biblioteca de audios:', error.message); }
+          const conversationContext = await loadConversationContext({ leadRef, history: agent.history || [] });
+          const decision = failedAudio && !text
+            ? { ...(agent.sales || {}), reply: acknowledgement }
+            : /\b(?:no me (?:escribas|env[ií]es)|cancelar|cancela|detente|pausa)\b/i.test(text)
+            ? { stop: true }
+            : /hablar con (?:una persona|un humano|un asesor)/i.test(text) ? { needsHuman: true }
+            : await extractSales({ sales: agent.sales || {}, history: agent.history || [], conversationContext, text, failedAudio });
+          turn = buildWebsiteSalesTurn({ agent, decision, images, batchKey, audioOptions });
+          if (failedAudio && !text) turn = { ...turn, sales: agent.sales || {}, reply: acknowledgement, messages: [], audioMoment: '' };
+        } else if (/\b(?:no me (?:escribas|env[ií]es)|cancelar|cancela|detener|detente|pausar|pausa|hablar con (?:una persona|un humano|un asesor))\b/i.test(text)) {
           decision = { brief: normalizeConversationBrief(agent.brief, images), action: 'pause', reply: '' };
         } else if (agent.status === 'generating') {
           const business = agent.negocioId ? (await db.collection('Negocios').doc(agent.negocioId).get()).data() : null;
@@ -436,7 +449,7 @@ export function createSampleConversationAgent({ db, send, generate, extract = ex
           } catch (error) { logger.warn('[sample-agent] audio de respuesta:', error.message); }
           await anchor.ref.update({ flowAudioAttempted: true, flowAudioSent: sentAudioMoment });
         }
-        if ((!sentAudioMoment || turn.audioIntro) && deliver) {
+        if ((!sentAudioMoment || turn.audioIntro) && deliver && !(turn.sales && anchorItem.salesReplySent)) {
           if (!await isCurrent()) {
             if (!generation) return;
             deliver = false;
@@ -446,11 +459,19 @@ export function createSampleConversationAgent({ db, send, generate, extract = ex
               await anchor.ref.update({ readyIntroSent: true });
             }
             await send(leadRef.id, generation.sampleUrl);
-          } else if (turn.reply) await send(leadRef.id, turn.reply);
+          } else if (turn.reply) {
+            await send(leadRef.id, sentAudioMoment && turn.audioIntro ? turn.audioFollowup ?? turn.reply : turn.reply);
+            if (turn.sales) await anchor.ref.update({ salesReplySent: true });
+          }
+        }
+        for (let index = anchorItem.salesMessagesSent || 0; deliver && index < (turn.messages || []).length; index++) {
+          if (!await isCurrent()) return;
+          await send(leadRef.id, turn.messages[index]);
+          await anchor.ref.update({ salesMessagesSent: index + 1 });
         }
         if (sentAudioMoment || deliver) await anchor.ref.update({ replySent: true });
       }
-      const actualReply = packageResult ? `${packageResult.text}${turn.reply ? `\n${turn.reply}` : ''}` : sentAudioMoment ? `${turn.audioScript}${turn.audioIntro ? `\n${turn.reply}` : ''}` : turn.reply;
+      const actualReply = [packageResult ? `${packageResult.text}${turn.reply ? `\n${turn.reply}` : ''}` : sentAudioMoment ? `${turn.audioScript}${turn.audioIntro ? `\n${turn.audioFollowup ?? turn.reply}` : ''}` : turn.reply, ...(turn.messages || [])].filter(Boolean).join('\n\n');
       const history = [...(agent.history || []), ...entries.map((item) => ({ role: 'customer', text: clean(item.content, 2000), mediaType: item.mediaType })), ...(turn.action !== 'handoff' && actualReply && (sentAudioMoment || deliver || anchorItem.replySent) ? [{ role: 'assistant', text: actualReply }] : [])].slice(-24);
       await db.runTransaction(async (tx) => {
         const current = (await tx.get(leadRef)).data() || {};
@@ -463,8 +484,10 @@ export function createSampleConversationAgent({ db, send, generate, extract = ex
           'sampleAgent.enabled': enabled, 'sampleAgent.status': status, 'sampleAgent.deliveryPaused': ['pause', 'handoff'].includes(turn.action),
           'sampleAgent.hasPendingWork': enabled && revision(current) !== expectedRevision,
           'sampleAgent.updatedAt': new Date(now()), 'sampleAgent.error': '',
-          'sampleAgent.pauseReason': turn.action === 'handoff' ? 'other_service_or_human_conversation' : '',
+          'sampleAgent.pauseReason': turn.action === 'handoff' ? (turn.sales ? 'website_sales_advisor_required' : 'other_service_or_human_conversation') : '',
           'sampleAgent.audioMomentsSent': [...new Set([...(agent.audioMomentsSent || []), ...(sentAudioMoment ? [sentAudioMoment] : [])])],
+          ...(turn.sales ? { 'sampleAgent.sales': turn.sales, ...(turn.sales.contactName ? { nombre: turn.sales.contactName } : {}),
+            ...(turn.action === 'handoff' ? { salesBrainMode: 'copilot' } : {}) } : {}),
           ...(generation ? { 'sampleAgent.negocioId': generation.negocioId } : {}),
         });
         for (const doc of docs) tx.update(doc.ref, { state: 'done' });

@@ -1,6 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { agentCanReply } from './sampleConversationAgent.js';
 import { ms, nextClosingTime } from './closingConfig.js';
+import { WEBSITE_SALES_MODE } from './websiteSalesConversation.js';
+const salesMessages = [
+  'Hola, soy Sergio Maldonado, de Negocios Web. ¿Con quién tengo el gusto?',
+  'Hola, ¿todavía te interesa la página web de la promoción de $990? Cuéntame un poco de tu negocio y con gusto te comparto información.',
+  'Si te interesa retomar la información de tu página web, puedes escribirme por aquí cuando te quede mejor.',
+];
 const messages = [
   'Para preparar tu muestra gratuita, ¿cómo se llama tu negocio?',
   'Hola 😊 Podemos empezar tu muestra con unos datos sencillos. Cuéntame a qué se dedica tu negocio y te voy guiando.',
@@ -9,7 +15,7 @@ const messages = [
 export function eligibleWelcomeRecovery(lead) {
   const a = lead?.sampleAgent;
   return agentCanReply(lead) && ['collecting', 'awaiting_confirmation'].includes(a.status)
-    && !a.brief?.companyName && !a.brief?.activity && !a.confirmationHash
+    && !(a.mode === WEBSITE_SALES_MODE ? a.sales?.contactName || a.sales?.activity || a.sales?.basicExamplesSent : a.brief?.companyName || a.brief?.activity) && !a.confirmationHash
     && !lead.closing && lead.estado !== 'compro' && lead.planDeposit?.status !== 'paid'
     && !lead.stopSequences && !lead.queue?.claimedBy && lead.queue?.status !== 'claimed'
     && !lead.sampleSubmittedAt && !lead.webSales?.sample?.sentAt && !lead.sampleLinkSentAt && !lead.webLinkSentAt;
@@ -21,6 +27,7 @@ export function createSampleWelcomeRecovery({ db, store, send, now = Date.now })
     return db.runTransaction(async tx => {
       const lead = (await tx.get(ref)).data(), previous = (await tx.get(jobs.doc(ref.id))).data();
       if (!eligibleWelcomeRecovery(lead) || lead.welcomeRecovery || previous || (lead.sampleAgent.version || '') !== version || (lead.sampleAgent.inboxRevision || 0) !== revision) return false;
+      textAlreadySent ||= lead.sampleAgent.mode === WEBSITE_SALES_MODE;
       const at = new Date(now()), stage = textAlreadySent ? 1 : 0;
       tx.update(ref, { welcomeRecovery: { state: 'active', stage, version, revision, startedAt: at, updatedAt: at } });
       tx.set(jobs.doc(ref.id), { leadId: ref.id, stage, version, revision, firstTextAt: textAlreadySent ? at : null, nextAt: nextClosingTime(now() + (textAlreadySent ? cfg.welcomeRecoveryFirstHours * 3600000 : 0), cfg), leaseUntil: new Date(0), updatedAt: at });
@@ -81,7 +88,8 @@ export function createSampleWelcomeRecovery({ db, store, send, now = Date.now })
           });
           if (!canSend) continue;
           // The same process recognizes these outbound echoes as automation, not a human taking over.
-          sending.add(ref.id); try { await send(ref.id, messages[acquired.stage]); } finally { sending.delete(ref.id); }
+          const lead = (await ref.get()).data();
+          sending.add(ref.id); try { await send(ref.id, (lead?.sampleAgent?.mode === WEBSITE_SALES_MODE ? salesMessages : messages)[acquired.stage]); } finally { sending.delete(ref.id); }
           await db.runTransaction(async tx => {
             const lead = (await tx.get(ref)).data(), job = (await tx.get(doc.ref)).data();
             if (!job || job.owner !== owner || lead.welcomeRecovery?.state !== 'active') return;

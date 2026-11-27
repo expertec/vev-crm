@@ -15,8 +15,10 @@ test('el agente recibe la oferta de campaña separada de los datos del cliente',
 
 test('las dudas de precio después del resumen también reciben la oferta verificada', async () => {
   const result = await interpretSampleApproval({ brief: {}, text: '¿Cuánto cuesta?', salesKnowledge: SAMPLE_CAMPAIGN_OFFER }, async (_resource, body) => {
-    assert.match(body.instructions, /\$990 MXN al año/);
-    return { output_text: JSON.stringify({ intent: 'question', reply: 'Son $990 MXN al año.' }) };
+    assert.match(body.instructions, /\$990 MXN/);
+    assert.match(body.instructions, /\$590 MXN al año/);
+    assert.match(body.instructions, /\$1,690 MXN/);
+    return { output_text: JSON.stringify({ intent: 'question', reply: 'Son $990 MXN inicialmente y $590 de renovación anual.' }) };
   });
   assert.equal(result.intent, 'question');
 });

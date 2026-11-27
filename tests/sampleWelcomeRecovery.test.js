@@ -3,6 +3,18 @@ import assert from 'node:assert/strict';
 import { createSampleWelcomeRecovery } from '../services/sampleWelcomeRecovery.js';
 import { sanitizeClosingConfig } from '../services/closingConfig.js';
 import { closingDb } from './helpers/closingDb.js';
+import { WEBSITE_SALES_MODE } from '../services/websiteSalesConversation.js';
+
+test('nueva campaña espera antes de recordar y no ofrece muestras; conocer el nombre cancela recuperación', async () => {
+ const h = harness(); await h.ref.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': {} });
+ assert.equal(await h.enroll(), true);
+ await h.service.tick(); assert.equal(h.sends.length, 0);
+ h.advance(2 * 3600000); await h.service.tick(); assert.equal(h.sends.length, 1);
+ assert.doesNotMatch(h.sends[0][1], /muestra/);
+ assert.match(h.sends[0][1], /promoción de \$990/);
+ await h.ref.update({ 'sampleAgent.sales.contactName': 'Ana' });
+ h.advance(24 * 3600000); await h.service.tick(); assert.equal(h.sends.length, 1);
+});
 const initial = () => ({ nombre: 'Cliente', estado: 'nuevo', sampleAgent: { enabled: true, status: 'collecting', version: 'v1', inboxRevision: 1, brief: {}, audioMomentsSent: ['welcome'], history: [{ role: 'customer', text: 'Quiero información de la página' }, { role: 'assistant', text: 'Bienvenida' }], updatedAt: new Date('2026-10-31T16:00:00Z') } });
 function harness(extra = {}) {
  const h = closingDb({ 'leads/a': initial() }); let clock = Date.parse('2026-10-31T16:00:00Z'), cfg = sanitizeClosingConfig({}); const sends = [];

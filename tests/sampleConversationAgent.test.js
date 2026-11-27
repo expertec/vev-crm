@@ -3,6 +3,112 @@ import assert from 'node:assert/strict';
 import { createSampleConversationAgent, createSampleConversationContextLoader, normalizeConversationBrief, missingBriefQuestion, isExplicitSampleConfirmation, sampleInputFromConversation, extractConversationBrief, interpretSampleApproval, agentCanReply, briefSummary } from '../services/sampleConversationAgent.js';
 import { shouldBlockSequenceByLeadContext } from '../utils/sequenceTriggerGuards.js';
 import { isWebsiteCampaignIntro } from '../utils/websiteCampaignContext.js';
+import { WEBSITE_SALES_MODE, WEBSITE_WELCOME } from '../services/websiteSalesConversation.js';
+
+test('nueva campaña guarda nombre, presenta Básico primero y nunca genera una muestra', async () => {
+  let step = 0;
+  const decisions = [
+    { reply: '' },
+    { contactName: 'Ana', reply: '' },
+    { contactName: 'Ana', companyName: 'Flores Ana', activity: 'Florería', objective: 'Recibir pedidos' },
+    { reply: '¿Te gustaría continuar con el Básico?' },
+    { wantsPremium: true },
+  ];
+  const s = setup(async () => { throw Error('No debe recopilar una muestra'); }, undefined, { extractSales: async () => decisions[step++] });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': {} });
+  await s.receive('Información de la web de $990', 'sales-1');
+  assert.equal(s.replies[0], WEBSITE_WELCOME);
+  await s.receive('Soy Ana', 'sales-2');
+  assert.equal((await s.leadRef.get()).data().nombre, 'Ana');
+  assert.match(s.replies[1], /Ana.*negocio/);
+  await s.receive('Mi florería se llama Flores Ana, quiero recibir pedidos', 'sales-3');
+  assert.match(s.replies.join('\n'), /crumamultiservicios/);
+  assert.doesNotMatch(s.replies.join('\n'), /ripesa/);
+  await s.receive('ok', 'sales-4');
+  assert.doesNotMatch(s.replies.join('\n'), /ripesa/);
+  await s.receive('Quiero ver el premium con más secciones', 'sales-5');
+  assert.match(s.replies.join('\n'), /ripesa/);
+  assert.equal(s.jobs.length, 0);
+  assert.deepEqual(s.errors, []);
+  await s.receive('Quiero ver el premium con más secciones', 'sales-5');
+  assert.equal(step, 5);
+});
+
+test('nueva campaña no usa el audio antiguo de muestras y usa la nueva bienvenida una sola vez', async () => {
+  for (const script of ['Te ayudo con tu muestra. ¿Cómo se llama tu negocio?', WEBSITE_WELCOME]) {
+    let audioCount = 0;
+    const s = setup(async () => { throw Error('No debe recopilar una muestra'); }, undefined, {
+      extractSales: async () => ({ reply: '' }),
+      loadAudioOptions: async () => [{ moment: 'welcome', script }],
+      sendFlowAudio: async () => { audioCount++; return true; },
+    });
+    await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE });
+    await s.receive('Hola', 'sales-welcome');
+    assert.equal(audioCount, script === WEBSITE_WELCOME ? 1 : 0);
+    assert.deepEqual(s.replies, script === WEBSITE_WELCOME ? [] : [WEBSITE_WELCOME]);
+    await s.receive('Hola otra vez', 'sales-second');
+    assert.equal(audioCount, script === WEBSITE_WELCOME ? 1 : 0);
+    assert.deepEqual(s.errors, []);
+  }
+});
+
+test('ejemplos de venta reanudan desde el último mensaje confirmado sin repetir respuesta ni enlaces', async () => {
+  let fail = true;
+  const sent = [];
+  const s = setup(async () => { throw Error('No debe recopilar una muestra'); }, undefined, {
+    extractSales: async () => ({ contactName: 'Ana', activity: 'Florería', objective: 'Vender', reply: 'Sí, el dominio .com está incluido.' }),
+    send: async (_id, text) => { if (text.includes('📌') && fail) { fail = false; throw Error('Fallo temporal'); } sent.push(text); },
+  });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.history': [{ role: 'assistant', text: WEBSITE_WELCOME }] });
+  await s.receive('Quiero recibir pedidos', 'sales-retry');
+  assert.equal(sent.length, 2);
+  await s.agent.resume();
+  assert.equal(sent.length, 4);
+  assert.equal(sent.filter(text => text.includes('Aquí') || text.includes('aquí')).length, 1);
+  assert.equal(sent.filter(text => text === 'Sí, el dominio .com está incluido.').length, 1);
+  assert.equal((await s.leadRef.get()).data().sampleAgent.sales.basicExamplesSent, true);
+  assert.equal(s.jobs.length, 0);
+});
+
+test('bienvenida por audio conserva la respuesta comercial y usa presentación por texto si falla el audio', async () => {
+  for (const audioWorks of [true, false]) {
+    const s = setup(async () => { throw Error('No debe recopilar una muestra'); }, undefined, {
+      extractSales: async () => ({ reply: 'El precio inicial es de $990 y la renovación anual de $590.' }),
+      loadAudioOptions: async () => [{ moment: 'welcome', script: WEBSITE_WELCOME }],
+      sendFlowAudio: async () => audioWorks,
+    });
+    await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE });
+    await s.receive('¿Cuánto cuesta?', 'sales-price');
+    assert.equal(s.replies.length, 1);
+    assert.match(s.replies[0], /renovación anual de \$590/);
+    assert.equal(s.replies[0].includes(WEBSITE_WELCOME), !audioWorks);
+    assert.deepEqual(s.errors, []);
+  }
+});
+
+test('un audio ilegible no adelanta ejemplos ni cambia el nombre de la nueva campaña', async () => {
+  const s = setup(async () => { throw Error('No debe recopilar una muestra'); }, async () => { throw Error('Audio ilegible'); }, {
+    extractSales: async () => { throw Error('No debe inventar una respuesta al audio'); },
+  });
+  const sales = { contactName: 'Ana', activity: 'Florería', objective: 'Vender' };
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': sales });
+  await s.receive('', 'sales-audio', { mediaType: 'audio', mediaUrl: 'https://example.com/audio.ogg' });
+  assert.deepEqual((await s.leadRef.get()).data().sampleAgent.sales, sales);
+  assert.equal(s.replies.length, 1);
+  assert.match(s.replies[0], /No pude entender ese audio/);
+  assert.equal(s.jobs.length, 0);
+});
+
+test('contratación en nueva campaña pausa automatización y deja aviso para atención humana', async () => {
+  const s = setup(async () => { throw Error('No debe recopilar una muestra'); }, undefined, { extractSales: async () => ({ needsHuman: true }) });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE });
+  await s.receive('Quiero contratar, ¿dónde pago?', 'sales-human');
+  const lead = (await s.leadRef.get()).data();
+  assert.equal(lead.sampleAgent.enabled, false);
+  assert.equal(lead.salesBrainMode, 'copilot');
+  assert.match(s.replies[0], /persona del equipo/);
+  assert.equal(s.jobs.length, 0);
+});
 
 const complete = () => normalizeConversationBrief({ companyName: 'Makiatto', activity: 'Venta de bocinas y amplificadores', objective: 'Cotizaciones por WhatsApp', offerings: ['Bocinas activas', 'Amplificadores'], customers: 'Músicos y organizadores', differentiators: 'Asesoría para elegir equipo', serviceArea: 'Monterrey', logoChoice: 'none', colorPreference: 'Verde y negro', photosChoice: 'none' });
 

@@ -110,6 +110,7 @@ import { createSampleConversationAgent, createSampleConversationContextLoader, a
 import { createSampleLogoPreparer } from './services/sampleLogoPreparation.js';
 import { registerSamplePackageRoutes, createSamplePackageSender } from './services/samplePackages.js';
 import { createSampleSalesKnowledgeLoader } from './services/sampleSalesKnowledge.js';
+import { WEBSITE_SALES_MODE } from './services/websiteSalesConversation.js';
 import { registerSampleReactivationRoutes } from './services/sampleAgentReactivation.js';
 import { registerSampleProgressRoutes } from './services/sampleProgress.js';
 import { registerSampleRecoveryRoutes } from './services/sampleRecovery.js';
@@ -5562,7 +5563,7 @@ const sampleConversationAgent = createSampleConversationAgent({
   loadAudioOptions: () => loadSampleFlowAudioOptions(db),
 });
 const sampleReactivation = registerSampleReactivationRoutes(app, { db, onWelcomeSent: welcomeRecovery.enroll, extract: extractSampleBrief, generate: queueConversationSample, loadAudioOptions: () => loadSampleFlowAudioOptions(db), sendFlowAudio: createSampleFlowAudioSender({ db, bucket: admin.storage().bucket(), sendAudio: sendAudioUrlToLead }), readUser: (req) => readAiSampleUser(req, { admin, db }), transcribe: createSampleAudioTranscriber({ bucket: admin.storage().bucket() }), send: sendMessageToLead, cancelSequences: (leadId) => cancelAllSequences(leadId) });
-setSampleConversationHandler(sampleConversationAgent.receive, { activate: (leadId) => sampleReactivation.activate(leadId, { uid: 'website-inquiry-automation', role: 'admin' }) });
+setSampleConversationHandler(sampleConversationAgent.receive);
 registerSampleAgentAudioRoutes(app, { db, bucket: admin.storage().bucket(), readUser: (req) => readAiSampleUser(req, { admin, db }) });
 const sampleRecoveryService = registerSampleRecoveryRoutes(app, {
   db, readUser: (req) => readAiSampleUser(req, { admin, db }), extract: extractSampleBrief,
@@ -5619,7 +5620,7 @@ app.post('/api/crm/lead-business/sample-agent', async (req, res) => {
       if (enabled && lead.sampleAgent?.status === 'generating') throw Object.assign(new Error('La muestra ya se está generando.'), { status: 409 });
       const reset = !lead.sampleAgent || lead.sampleAgent.status === 'completed';
       tx.update(ref, {
-        ...(reset ? { sampleAgent: { enabled, version: randomUUID(), status: enabled ? 'collecting' : 'paused', history: [], images: [], brief: {}, confirmationHash: '', updatedAt: new Date() } } : {
+        ...(reset ? { sampleAgent: { enabled, mode: WEBSITE_SALES_MODE, sales: {}, version: randomUUID(), status: enabled ? 'collecting' : 'paused', history: [], images: [], brief: {}, confirmationHash: '', updatedAt: new Date() } } : {
           'sampleAgent.version': randomUUID(),
           'sampleAgent.enabled': enabled, 'sampleAgent.status': enabled ? 'collecting' : 'paused', 'sampleAgent.updatedAt': new Date(), 'sampleAgent.error': '', 'sampleAgent.confirmationHash': '', 'sampleAgent.deliveryPaused': !enabled,
         }),
