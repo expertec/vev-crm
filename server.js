@@ -110,7 +110,7 @@ import { createSampleConversationAgent, createSampleConversationContextLoader, a
 import { createSampleLogoPreparer } from './services/sampleLogoPreparation.js';
 import { registerSamplePackageRoutes, createSamplePackageSender } from './services/samplePackages.js';
 import { createSampleSalesKnowledgeLoader } from './services/sampleSalesKnowledge.js';
-import { WEBSITE_SALES_MODE } from './services/websiteSalesConversation.js';
+import { WEBSITE_SALES_MODE, WEBSITE_PAYMENT_PLANS } from './services/websiteSalesConversation.js';
 import { registerSampleReactivationRoutes } from './services/sampleAgentReactivation.js';
 import { registerSampleProgressRoutes } from './services/sampleProgress.js';
 import { registerSampleRecoveryRoutes } from './services/sampleRecovery.js';
@@ -5553,6 +5553,8 @@ registerClosingRoutes(app, { db, bucket: admin.storage().bucket(), store: closin
 setClosingConversationHandler({ ...closingAgent, pause: pauseSalesAutomation, isSending: id => closingAgent.isSending(id) || welcomeRecovery.isSending(id) });
 
 const sampleConversationAgent = createSampleConversationAgent({
+  preparePayment: (leadId, body) => planDepositService.prepare(leadId, body),
+  sendPayment: (leadId, id, options) => planDepositService.send(leadId, id, options),
   onWelcomeSent: welcomeRecovery.enroll, onInbound: welcomeRecovery.cancelInTransaction,
   extract: extractSampleBrief,
   loadConversationContext: createSampleConversationContextLoader({ transcribe: createSampleAudioTranscriber({ bucket: admin.storage().bucket() }) }),
@@ -7524,7 +7526,10 @@ const planDepositService = registerPlanDepositRoutes(app, {
     const cfg = await closingStore.get();
     const offers = [...cfg.offers.filter(o => offerAvailable(o))];
     if (lead?.closing?.offer && offerAvailable(lead.closing.offer) && !offers.some(o => offerPlanId(o) === offerPlanId(lead.closing.offer))) offers.push(lead.closing.offer);
-    const closingPlans = offers.map(o => ({ id: offerPlanId(o), name: o.name, totalCents: o.totalCents, closingOffer: o }));
+    const closingPlans = [
+      ...(lead?.sampleAgent?.sales ? WEBSITE_PAYMENT_PLANS : []),
+      ...offers.map(o => ({ id: offerPlanId(o), name: o.name, totalCents: o.totalCents, closingOffer: o })),
+    ];
     const [site, catalog] = await Promise.all([
       db.collection('SiteConfig').doc('catalog').get(),
       db.collection(FINANCE_CATALOG_COLLECTION).orderBy('updatedAt', 'desc').limit(300).get(),

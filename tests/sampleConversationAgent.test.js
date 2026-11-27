@@ -134,15 +134,72 @@ test('un audio ilegible no adelanta ejemplos ni cambia el nombre de la nueva cam
   assert.equal(s.jobs.length, 0);
 });
 
-test('pago directo en nueva campaña pausa automatización y deja aviso para atención humana', async () => {
+test('pago directo en nueva campaña pregunta método sin pausar ni ofrecer otra muestra', async () => {
   const s = setup(async () => { throw Error('No debe recopilar una muestra'); }, undefined, { extractSales: async () => ({ nextStep: 'pay', needsHuman: true, handoffReason: 'purchase' }) });
   await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE });
   await s.receive('Quiero contratar, ¿dónde pago?', 'sales-human');
   const lead = (await s.leadRef.get()).data();
-  assert.equal(lead.sampleAgent.enabled, false);
-  assert.equal(lead.salesBrainMode, 'copilot');
-  assert.match(s.replies[0], /persona del equipo/);
+  assert.equal(lead.sampleAgent.enabled, true);
+  assert.equal(lead.sampleAgent.sales.paymentStage, 'method');
+  assert.match(s.replies[0], /OXXO.*SPEI/);
+  assert.doesNotMatch(s.replies[0], /persona del equipo|muestra gratuita/);
   assert.equal(s.jobs.length, 0);
+});
+
+test('Adrián elige OXXO, comparte datos y recibe la referencia por el servicio configurado', async () => {
+  const decisions = [{ nextStep: 'pay' }, { nextStep: 'pay', paymentMethod: 'oxxo' }, { paymentCustomerName: 'Adrián López', paymentEmail: 'adrian@example.com' }];
+  const prepared = [], sent = [];
+  const s = setup(async () => { throw Error('No debe iniciar la muestra'); }, undefined, {
+    extractSales: async () => decisions.shift(),
+    preparePayment: async (leadId, body) => { prepared.push({ leadId, body }); return { requestId: 'reference' }; },
+    sendPayment: async (leadId, id, options) => { assert.equal(await options.isCurrent(), true); assert.equal(options.requireImage, true); sent.push({ leadId, id }); },
+  });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': { contactName: 'Adrián', activity: 'Aceites para carro', objective: 'Catálogo', basicExamplesSent: true, sampleOfferSent: true } });
+  await s.receive('Y si ya quiero pagar?', 'pay-request');
+  assert.match(s.replies[0], /OXXO.*SPEI/);
+  await s.receive('OXXO', 'pay-method');
+  assert.match(s.replies[1], /nombre y apellido.*correo/);
+  assert.equal(prepared.length, 0);
+  await s.receive('Adrián López, adrian@example.com', 'pay-details');
+  assert.equal(prepared.length, 1);
+  assert.equal(prepared[0].body.amount, '495.00');
+  assert.equal(prepared[0].body.method, 'oxxo');
+  assert.equal(sent.length, 1);
+  const lead = (await s.leadRef.get()).data();
+  assert.equal(lead.sampleAgent.enabled, true);
+  assert.equal(lead.sampleAgent.sales.paymentRequestId, 'reference');
+  assert.equal(lead.sampleAgent.sales.paymentStage, 'awaiting_payment');
+  assert.match(lead.sampleAgent.history.at(-1).text, /Pendiente de confirmación/);
+  await s.receive('Adrián López, adrian@example.com', 'pay-details');
+  assert.equal(sent.length, 1);
+  assert.equal(s.jobs.length, 0);
+  assert.deepEqual(s.errors, []);
+});
+
+test('si falla el envío de referencia SPEI reintenta la misma sin crear otro cobro', async () => {
+  let preparations = 0, sends = 0;
+  const s = setup(async () => { throw Error('No debe iniciar la muestra'); }, undefined, {
+    extractSales: async () => ({ nextStep: 'pay', paymentMethod: 'spei' }),
+    preparePayment: async (_id, body) => { preparations++; assert.equal(body.amount, '845.00'); return { requestId: 'spei-reference' }; },
+    sendPayment: async () => { if (++sends === 1) throw Error('Fallo de envío'); },
+  });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': { contactName: 'Adrián', selectedPlan: 'premium' } });
+  await s.receive('Quiero pagar por transferencia', 'pay-spei-retry');
+  await s.agent.resume();
+  assert.equal(preparations, 1);
+  assert.equal(sends, 2);
+  assert.equal((await s.leadRef.get()).data().sampleAgent.sales.paymentRequestId, 'spei-reference');
+});
+
+test('un anticipo confirmado impide generar otra referencia aunque el cliente vuelva a pedir pagar', async () => {
+  const s = setup(async () => { throw Error('No debe iniciar muestra'); }, undefined, {
+    extractSales: async () => { throw Error('El estado pagado ya está verificado'); },
+    preparePayment: async () => { throw Error('No debe generar otro cobro'); },
+  });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': { contactName: 'Adrián', basicExamplesSent: true }, planDeposit: { status: 'paid' } });
+  await s.receive('Quiero pagar por transferencia', 'paid-already');
+  assert.equal((await s.leadRef.get()).data().sampleAgent.enabled, false);
+  assert.deepEqual(s.errors, []);
 });
 
 test('Adrián pregunta cómo iniciar, acepta la muestra y continúa brief sin repetir nombre, actividad ni objetivo', async () => {

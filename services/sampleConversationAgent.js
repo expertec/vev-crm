@@ -203,7 +203,7 @@ export function createSampleConversationContextLoader({ transcribe }) {
 }
 
 // Durable inbox + lease. Persist first, then answer one quiet batch rather than each fragment.
-export function createSampleConversationAgent({ db, send, generate, extract = extractConversationBrief, extractSales = extractWebsiteSalesTurn, interpretApproval = interpretSampleApproval, transcribe, sendFlowAudio, sendPackage, onWelcomeSent = async () => {}, onInbound = async () => {}, loadAudioOptions = async () => [], loadConversationContext = async () => [], loadSalesKnowledge = async () => SAMPLE_CAMPAIGN_OFFER, debounceMs = 4000, imageDebounceMs = debounceMs ? Math.max(debounceMs, 8000) : 0, now = Date.now, logger = console }) {
+export function createSampleConversationAgent({ db, send, generate, preparePayment, sendPayment, extract = extractConversationBrief, extractSales = extractWebsiteSalesTurn, interpretApproval = interpretSampleApproval, transcribe, sendFlowAudio, sendPackage, onWelcomeSent = async () => {}, onInbound = async () => {}, loadAudioOptions = async () => [], loadConversationContext = async () => [], loadSalesKnowledge = async () => SAMPLE_CAMPAIGN_OFFER, debounceMs = 4000, imageDebounceMs = debounceMs ? Math.max(debounceMs, 8000) : 0, now = Date.now, logger = console }) {
   const timers = new Map();
   let resuming = false;
   let legacyCursor = null;
@@ -315,7 +315,9 @@ export function createSampleConversationAgent({ db, send, generate, extract = ex
           try { audioOptions = (await loadAudioOptions()).filter(audio => !agent.audioMomentsSent?.includes(audio.moment)); }
           catch (error) { logger.warn('[website-sales] biblioteca de audios:', error.message); }
           const conversationContext = await loadConversationContext({ leadRef, history: agent.history || [] });
-          const decision = failedAudio && !text
+          const decision = lead.planDeposit?.status === 'paid'
+            ? { nextStep: 'paid_claim', needsHuman: true, handoffReason: 'unverified_terms' }
+            : failedAudio && !text
             ? { ...(agent.sales || {}), reply: acknowledgement }
             : /\b(?:no me (?:escribas|env[ií]es)|cancelar|cancela|detente|pausa)\b/i.test(text)
             ? { stop: true }
@@ -448,6 +450,23 @@ export function createSampleConversationAgent({ db, send, generate, extract = ex
         // A confirmed job is already queued: keep its state without sending a stale acknowledgement.
       }
       if (!anchorItem.replySent) {
+        if (deliver && turn.payment) {
+          if ((await leadRef.get()).data()?.planDeposit?.status === 'paid') throw new Error('El anticipo ya está confirmado. Revisa el pago antes de continuar.');
+          if (!preparePayment || !sendPayment) throw new Error('El generador de referencias de pago no está conectado al asistente.');
+          let payment = anchorItem.paymentPrepared;
+          if (!payment) {
+            payment = await preparePayment(leadRef.id, turn.payment);
+            if (!payment?.requestId) throw new Error('No se pudo generar la referencia de pago.');
+            await anchor.ref.update({ paymentPrepared: payment });
+          }
+          turn.sales.paymentRequestId = payment.requestId;
+          await anchor.ref.update({ turn });
+          if (!await isCurrent()) return;
+          if (!anchorItem.paymentSent) {
+            await sendPayment(leadRef.id, payment.requestId, { isCurrent, requireImage: ['oxxo', 'spei'].includes(turn.payment.method) });
+            await anchor.ref.update({ paymentSent: true });
+          }
+        }
         if (deliver && turn.packageId && sendPackage && !packageResult) {
           packageResult = await sendPackage({ leadId: leadRef.id, packageId: turn.packageId, isCurrent, state: anchorItem.packageDelivery || {}, save: (packageDelivery) => anchor.ref.update({ packageDelivery }) });
           if (!packageResult) throw new Error('El paquete ya no está disponible. Revisa sus datos antes de continuar.');
@@ -481,7 +500,8 @@ export function createSampleConversationAgent({ db, send, generate, extract = ex
         }
         if (sentAudioMoment || deliver) await anchor.ref.update({ replySent: true });
       }
-      const actualReply = [packageResult ? `${packageResult.text}${turn.reply ? `\n${turn.reply}` : ''}` : sentAudioMoment ? `${turn.audioScript}${turn.audioIntro ? `\n${turn.audioFollowup ?? turn.reply}` : ''}` : turn.reply, ...(turn.messages || [])].filter(Boolean).join('\n\n');
+      const actualReply = [packageResult ? `${packageResult.text}${turn.reply ? `\n${turn.reply}` : ''}` : sentAudioMoment ? `${turn.audioScript}${turn.audioIntro ? `\n${turn.audioFollowup ?? turn.reply}` : ''}` : turn.reply,
+        ...(turn.messages || []), ...(turn.payment && turn.sales?.paymentRequestId ? [`Referencia de anticipo enviada por la herramienta de pago (${turn.payment.method}, $${turn.payment.amount} MXN). Pendiente de confirmación de Stripe.`] : [])].filter(Boolean).join('\n\n');
       const history = [...(agent.history || []), ...entries.map((item) => ({ role: 'customer', text: clean(item.content, 2000), mediaType: item.mediaType })), ...(turn.action !== 'handoff' && actualReply && (sentAudioMoment || deliver || anchorItem.replySent) ? [{ role: 'assistant', text: actualReply }] : [])].slice(-24);
       await db.runTransaction(async (tx) => {
         const current = (await tx.get(leadRef)).data() || {};

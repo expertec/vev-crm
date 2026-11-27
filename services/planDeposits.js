@@ -251,9 +251,14 @@ export function registerPlanDepositRoutes(app, { db, stripe, readUser, canAccess
     });
     if (!record) return { success: true, duplicate: true };
     try {
+      const checkCurrent = async () => {
+        if (internalRequests.has(req) && req.isCurrent && !await req.isCurrent()) throw fail('La conversación cambió antes de enviar la referencia.', 409);
+      };
+      await checkCurrent();
       if (record.method === 'card') {
         const session = await stripe.checkout.sessions.retrieve(record.checkoutSessionId);
         if (session.status !== 'open' || session.payment_status === 'paid' || session.expires_at * 1000 <= Date.now() || !session.url) throw fail('El enlace ya no está disponible. Consulta el cobro.', 409);
+        await checkCurrent();
         await send(leadId, depositMessage(record, { url: session.url }));
         await ref.update({ sentAt: new Date(), imageSent: false });
         return { success: true, imageSent: false };
@@ -263,21 +268,23 @@ export function registerPlanDepositRoutes(app, { db, stripe, readUser, canAccess
       const instructions = instructionsFor(intent, record);
       const renderer = record.method === 'oxxo' ? renderVoucher : renderSpei;
       const imageSent = Boolean(renderer && sendImage);
+      if (internalRequests.has(req) && req.requireImage && !imageSent) throw fail('El generador de imagen de pago no está disponible.', 503);
       const message = depositMessage(record, instructions, { voucherImage: imageSent });
       if (imageSent) {
         const imageUrl = await renderer({ requestId, paymentIntentId: intent.id, record, instructions });
         // Recheck after rendering: the voucher may expire or be paid while Chrome is loading it.
         const latest = await stripe.paymentIntents.retrieve(intent.id);
         if (latest.status !== 'requires_action' || (instructions.expiresAt && millis(instructions.expiresAt) <= Date.now())) throw fail('La ficha ya no está disponible para pagar. Consulta la referencia nuevamente.', 409);
+        await checkCurrent();
         await sendImage(leadId, imageUrl, message);
-      } else await send(leadId, message);
+      } else { await checkCurrent(); await send(leadId, message); }
       await ref.update({ instructions, message, imageSent, sentAt: new Date() });
       return { success: true, imageSent };
     } finally {
       await db.runTransaction(async tx => { const current = (await tx.get(ref)).data(); if (current?.sendOwner === owner) tx.update(ref, { sendLockUntil: new Date(0) }); });
     }
   });
-  const internal = async (path, body) => { const req = { body }; internalRequests.add(req); return handlers.get(path)(req); };
-  return { prepare: (leadId, body) => internal('prepare', { ...body, leadId }), send: (leadId, requestId) => internal('send', { leadId, requestId }) };
+  const internal = async (path, body, options = {}) => { const req = { body, ...options }; internalRequests.add(req); return handlers.get(path)(req); };
+  return { prepare: (leadId, body) => internal('prepare', { ...body, leadId }), send: (leadId, requestId, options) => internal('send', { leadId, requestId }, options) };
 
 }

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import Stripe from 'stripe';
 import { registerPlanDepositRoutes, handlePlanDepositEvent, depositAmountCents } from '../services/planDeposits.js';
+import { WEBSITE_PAYMENT_PLANS, buildWebsiteSalesTurn } from '../services/websiteSalesConversation.js';
 
 function harness(extra = {}) {
   let rows = new Map([
@@ -48,7 +49,7 @@ function harness(extra = {}) {
       },
     },
   };
-  registerPlanDepositRoutes({ get: (url, fn) => routes.set(`GET ${url.split('/').at(-1)}`, fn), post: (url, fn) => routes.set(`POST ${url.split('/').at(-1)}`, fn) }, {
+  const service = registerPlanDepositRoutes({ get: (url, fn) => routes.set(`GET ${url.split('/').at(-1)}`, fn), post: (url, fn) => routes.set(`POST ${url.split('/').at(-1)}`, fn) }, {
     db, stripe, readUser: async req => req.user, canAccess: (user, lead) => user.role === 'admin' || lead.assignedTo === user.uid,
     loadPlans: async () => [{ id: 'basic', name: 'Plan Web', totalCents: 99000 }], resolveBusiness: async () => 'shop', send: async (...args) => sends.push(args), logger: { error: (...args) => errors.push(args) }, ...extra,
   });
@@ -59,8 +60,44 @@ function harness(extra = {}) {
   };
   const prepare = (extra = {}) => call('prepare', { leadId: 'a', planId: 'basic', method: 'spei', amount: '495.00', ...extra });
   const pay = async (id = 'pi_1') => { const intent = intents.get(id); intent.status = 'succeeded'; intent.amount_received = intent.amount; return handlePlanDepositEvent(db, { type: 'payment_intent.succeeded', data: { object: structuredClone(intent) } }); };
-  return { db, stripe, sessions, intents, creates, customers, sends, cancels, errors, call, prepare, pay, read: path => rows.get(path), list: name => [...rows.entries()].filter(([path]) => path.startsWith(`${name}/`)) };
+  return { db, stripe, service, sessions, intents, creates, customers, sends, cancels, errors, call, prepare, pay, read: path => rows.get(path), list: name => [...rows.entries()].filter(([path]) => path.startsWith(`${name}/`)) };
 }
+
+test('ventas web reutiliza los generadores configurados y entrega imagen OXXO o SPEI con el anticipo correcto', async () => {
+  for (const method of ['oxxo', 'spei']) for (const selectedPlan of ['basic', 'premium']) {
+    const images = [], renders = [];
+    const render = async args => { renders.push(args); return 'https://storage.googleapis.com/private/reference.png'; };
+    const h = harness({ loadPlans: async () => WEBSITE_PAYMENT_PLANS, renderVoucher: render, renderSpei: render, sendImage: async (...args) => images.push(args) });
+    const turn = buildWebsiteSalesTurn({ agent: { sales: { contactName: 'Ana', selectedPlan } }, decision: {
+      nextStep: 'pay', paymentMethod: method, paymentCustomerName: 'Ana López', paymentEmail: 'ana@example.com',
+    }, images: [], batchKey: 'payment' });
+    const payment = await h.service.prepare('a', turn.payment);
+    assert.equal(payment.amount, selectedPlan === 'premium' ? 845 : 495);
+    const result = await h.service.send('a', payment.requestId, { requireImage: true, isCurrent: async () => true });
+    assert.equal(result.imageSent, true);
+    assert.equal(images.length, 1);
+    assert.equal(renders.length, 1);
+    assert.equal(h.sends.length, 0);
+    assert.equal(renders[0].record.amountCents, selectedPlan === 'premium' ? 84500 : 49500);
+    assert.equal(h.read(`PlanDepositRequests/${payment.requestId}`).status, 'pending');
+    assert.equal((await h.service.send('a', payment.requestId)).duplicate, true);
+    assert.equal(images.length, 1);
+  }
+});
+test('la imagen de pago no se envía si la conversación se pausa mientras se genera', async () => {
+  let current = true;
+  const images = [];
+  const h = harness({ renderSpei: async () => { current = false; return 'https://storage.googleapis.com/private/reference.png'; }, sendImage: async (...args) => images.push(args) });
+  const payment = await h.service.prepare('a', { planId: 'basic', amount: '495.00', method: 'spei' });
+  await assert.rejects(h.service.send('a', payment.requestId, { isCurrent: async () => current, requireImage: true }), /conversación cambió/);
+  assert.equal(images.length, 0);
+});
+test('pago automático no sustituye la imagen por texto si falta el generador configurado', async () => {
+  const h = harness();
+  const payment = await h.service.prepare('a', { planId: 'basic', amount: '495.00', method: 'spei' });
+  await assert.rejects(h.service.send('a', payment.requestId, { requireImage: true }), /generador de imagen/);
+  assert.equal(h.sends.length, 0);
+});
 
 test('rechazos de Stripe conservan diagnóstico y liberan el bloqueo para volver a intentar OXXO', async () => {
   const h = harness();

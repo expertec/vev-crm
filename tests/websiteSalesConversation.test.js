@@ -90,15 +90,42 @@ test('aceptar muestra requiere invitación previa, y el rechazo permite continua
   assert.equal(accepted.action, 'start_sample');
   assert.equal(accepted.sales.sampleAccepted, true);
   const declined = turn(offered.sales, { nextStep: 'decline_sample' });
-  assert.equal(declined.action, 'handoff');
+  assert.equal(declined.action, 'ask');
   assert.equal(declined.sales.sampleDeclined, true);
-  assert.match(declined.reply, /anticipo del 50%: \$495/);
+  assert.match(declined.reply, /anticipo del 50% es de \$495/);
+  assert.match(declined.reply, /OXXO.*SPEI/);
   assert.doesNotMatch(declined.reply, /muestra gratuita/);
   assert.notEqual(turn(declined.sales, { nextStep: 'start' }).sales.sampleAccepted, true);
 });
 test('pago directo, humano y cancelación tienen prioridad sobre la invitación a muestra', () => {
   const sales = { contactName: 'Ana', basicExamplesSent: true, sampleOfferSent: true };
-  assert.equal(turn(sales, { nextStep: 'pay' }).action, 'handoff');
+  assert.equal(turn(sales, { nextStep: 'pay' }).action, 'ask');
   assert.equal(turn(sales, { nextStep: 'accept_sample', needsHuman: true, handoffReason: 'explicit_human' }).action, 'handoff');
   assert.equal(turn(sales, { nextStep: 'accept_sample', stop: true }).action, 'pause');
+});
+
+test('OXXO recopila nombre completo y correo antes de preparar la ficha sin inventarlos', () => {
+  const sales = { contactName: 'Adrián', basicExamplesSent: true, sampleOfferSent: true };
+  const first = turn(sales, { nextStep: 'pay', paymentMethod: 'oxxo' });
+  assert.equal(first.action, 'ask');
+  assert.match(first.reply, /nombre y apellido.*correo/);
+  assert.equal(first.payment, undefined);
+  const ready = turn(first.sales, { paymentCustomerName: 'Adrián López', paymentEmail: 'adrian@example.com' });
+  assert.equal(ready.action, 'prepare_payment');
+  assert.equal(ready.payment.method, 'oxxo');
+  assert.equal(ready.payment.customerName, 'Adrián López');
+  assert.equal(ready.payment.email, 'adrian@example.com');
+  assert.equal(ready.payment.amount, '495.00');
+  assert.equal(ready.sales.paymentStage, 'awaiting_payment');
+});
+test('SPEI prepara exactamente el 50% del plan y un saludo posterior no crea otra referencia', () => {
+  for (const [selectedPlan, amount] of [['basic', '495.00'], ['premium', '845.00']]) {
+    const ready = turn({ contactName: 'Adrián', basicExamplesSent: true, selectedPlan }, { nextStep: 'pay', paymentMethod: 'spei' });
+    assert.equal(ready.action, 'prepare_payment');
+    assert.equal(ready.payment.amount, amount);
+    assert.equal(ready.payment.customerName, 'Adrián');
+    assert.equal(ready.payment.email, '');
+    assert.equal(turn(ready.sales, { reply: 'Gracias a ti.' }).payment, undefined);
+    assert.equal(turn(ready.sales, { nextStep: 'paid_claim' }).action, 'handoff');
+  }
 });
