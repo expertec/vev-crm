@@ -134,8 +134,8 @@ test('un audio ilegible no adelanta ejemplos ni cambia el nombre de la nueva cam
   assert.equal(s.jobs.length, 0);
 });
 
-test('contratación en nueva campaña pausa automatización y deja aviso para atención humana', async () => {
-  const s = setup(async () => { throw Error('No debe recopilar una muestra'); }, undefined, { extractSales: async () => ({ needsHuman: true, handoffReason: 'purchase' }) });
+test('pago directo en nueva campaña pausa automatización y deja aviso para atención humana', async () => {
+  const s = setup(async () => { throw Error('No debe recopilar una muestra'); }, undefined, { extractSales: async () => ({ nextStep: 'pay', needsHuman: true, handoffReason: 'purchase' }) });
   await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE });
   await s.receive('Quiero contratar, ¿dónde pago?', 'sales-human');
   const lead = (await s.leadRef.get()).data();
@@ -143,6 +143,83 @@ test('contratación en nueva campaña pausa automatización y deja aviso para at
   assert.equal(lead.salesBrainMode, 'copilot');
   assert.match(s.replies[0], /persona del equipo/);
   assert.equal(s.jobs.length, 0);
+});
+
+test('Adrián pregunta cómo iniciar, acepta la muestra y continúa brief sin repetir nombre, actividad ni objetivo', async () => {
+  let step = 0, briefCalls = 0;
+  const sales = { contactName: 'Adrián', activity: 'Fabricación de cercas de metal', objective: 'Catálogo en línea y recibir contactos', basicExamplesSent: true };
+  const s = setup(async input => {
+    briefCalls++;
+    assert.equal(input.brief.activity, sales.activity);
+    assert.equal(input.brief.objective, sales.objective);
+    assert.equal(input.message.text, 'Cercas del Norte');
+    assert.equal(input.salesKnowledge.price, '$990 MXN');
+    assert.equal(input.salesKnowledge.deposit.basic, '$495 MXN');
+    return { action: 'ask', reply: '¿Cuáles son tus principales productos o servicios?', brief: normalizeConversationBrief({ ...input.brief, companyName: 'Cercas del Norte' }) };
+  }, undefined, { extractSales: async () => step++ === 0 ? { nextStep: 'start', needsHuman: true, handoffReason: 'purchase' } : { nextStep: 'accept_sample' } });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': sales, 'sampleAgent.history': [{ role: 'assistant', text: '¿Te gustaría avanzar con el plan Básico?' }] });
+  await s.receive('¿Qué se necesita para iniciar?', 'adrian-start');
+  assert.match(s.replies[0], /Adrián.*50%.*\$495/s);
+  assert.match(s.replies[0], /muestra gratuita/);
+  assert.equal((await s.leadRef.get()).data().sampleAgent.enabled, true);
+  await s.receive('Sí, me gustaría verla primero', 'adrian-accept');
+  let lead = (await s.leadRef.get()).data();
+  assert.equal(lead.sampleAgent.mode, 'sample_brief');
+  assert.equal(lead.sampleAgent.sales.sampleAccepted, true);
+  assert.equal(lead.sampleAgent.brief.activity, sales.activity);
+  assert.equal(lead.sampleAgent.brief.objective, sales.objective);
+  assert.equal(lead.nombre, 'Adrián');
+  assert.match(s.replies[1], /¿Cómo se llama tu negocio/);
+  assert.doesNotMatch(s.replies[1], /a qué se dedica|con quién|Para qué/);
+  assert.equal(s.jobs.length, 0);
+  assert.equal(briefCalls, 0);
+  await s.receive('Cercas del Norte', 'adrian-business-name');
+  lead = (await s.leadRef.get()).data();
+  assert.equal(lead.sampleAgent.brief.companyName, 'Cercas del Norte');
+  assert.equal(briefCalls, 1);
+  assert.equal(step, 2);
+  assert.equal(s.jobs.length, 0);
+  assert.deepEqual(s.errors, []);
+});
+
+test('si falla el primer mensaje del brief, la aceptación se recupera sin perder datos ni generar', async () => {
+  let fail = true, calls = 0;
+  const sent = [];
+  const s = setup(async () => { throw Error('No debe recopilar dos veces'); }, undefined, {
+    extractSales: async () => { calls++; return { nextStep: 'accept_sample' }; },
+    send: async (_id, text) => { if (fail) { fail = false; throw Error('Fallo de envío'); } sent.push(text); },
+  });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': {
+    contactName: 'Adrián', activity: 'Cercas de metal', objective: 'Catálogo', basicExamplesSent: true, sampleOfferSent: true,
+  }, 'sampleAgent.history': [{ role: 'assistant', text: '¿Te gustaría ver una muestra gratuita?' }] });
+  await s.receive('Sí', 'sample-transition-retry');
+  assert.equal((await s.leadRef.get()).data().sampleAgent.mode, WEBSITE_SALES_MODE);
+  await s.agent.resume();
+  const lead = (await s.leadRef.get()).data();
+  assert.equal(lead.sampleAgent.mode, 'sample_brief');
+  assert.equal(lead.sampleAgent.brief.activity, 'Cercas de metal');
+  assert.equal(sent.length, 1);
+  assert.equal(calls, 1);
+  assert.equal(s.jobs.length, 0);
+});
+
+test('aceptar ver muestra con brief completo confirma resumen antes de generar', async () => {
+  const s = setup(async () => { throw Error('El brief completo ya existe'); }, undefined, {
+    extractSales: async () => ({ nextStep: 'accept_sample' }),
+  });
+  const brief = complete();
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.brief': brief, 'sampleAgent.sales': {
+    contactName: 'Ana', companyName: brief.companyName, activity: brief.activity, objective: brief.objective, basicExamplesSent: true, sampleOfferSent: true,
+  }, 'sampleAgent.history': [{ role: 'assistant', text: '¿Te gustaría ver una muestra gratuita antes de avanzar?' }] });
+  await s.receive('Sí', 'sample-accept-complete');
+  const lead = (await s.leadRef.get()).data();
+  assert.equal(lead.sampleAgent.status, 'awaiting_confirmation');
+  assert.equal(lead.sampleAgent.mode, 'sample_brief');
+  assert.ok(lead.sampleAgent.confirmationHash);
+  assert.equal(s.jobs.length, 0);
+  await s.receive('Confirmo', 'sample-confirm');
+  assert.equal(s.jobs.length, 1);
+  assert.deepEqual(s.errors, []);
 });
 
 const complete = () => normalizeConversationBrief({ companyName: 'Makiatto', activity: 'Venta de bocinas y amplificadores', objective: 'Cotizaciones por WhatsApp', offerings: ['Bocinas activas', 'Amplificadores'], customers: 'Músicos y organizadores', differentiators: 'Asesoría para elegir equipo', serviceArea: 'Monterrey', logoChoice: 'none', colorPreference: 'Verde y negro', photosChoice: 'none' });

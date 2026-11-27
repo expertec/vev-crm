@@ -322,6 +322,14 @@ export function createSampleConversationAgent({ db, send, generate, extract = ex
             : /hablar con (?:una persona|un humano|un asesor)/i.test(text) ? { needsHuman: true, handoffReason: 'explicit_human' }
             : await extractSales({ sales: agent.sales || {}, history: agent.history || [], conversationContext, text, failedAudio });
           turn = buildWebsiteSalesTurn({ agent, decision, images, batchKey, audioOptions });
+          if (turn.action === 'start_sample') {
+            const brief = normalizeConversationBrief(turn.brief, images);
+            const missing = missingBriefQuestion(brief);
+            turn = { ...turn, brief, nextMode: 'sample_brief', action: missing ? 'ask' : 'confirm',
+              hash: missing ? '' : fingerprint(brief),
+              reply: missing ? `Perfecto${turn.sales.contactName ? `, ${turn.sales.contactName}` : ''}. Prepararemos tu muestra gratuita con lo que ya me compartiste. ${missing}` : briefSummary(brief),
+              messages: [], audioMoment: '', audioIntro: false };
+          }
           if (failedAudio && !text) turn = { ...turn, sales: agent.sales || {}, reply: acknowledgement, messages: [], audioMoment: '' };
         } else if (/\b(?:no me (?:escribas|env[ií]es)|cancelar|cancela|detener|detente|pausar|pausa|hablar con (?:una persona|un humano|un asesor))\b/i.test(text)) {
           decision = { brief: normalizeConversationBrief(agent.brief, images), action: 'pause', reply: '' };
@@ -346,7 +354,9 @@ export function createSampleConversationAgent({ db, send, generate, extract = ex
         } else {
           try { audioOptions = (await loadAudioOptions()).filter((audio) => !agent.audioMomentsSent?.includes(audio.moment)); }
           catch (error) { logger.warn('[sample-agent] biblioteca de audios:', error.message); }
-          const salesKnowledge = { ...await loadSalesKnowledge(), ...(agent.recoveryOffer ? { recoveryOffer: agent.recoveryOffer } : {}) };
+          const salesKnowledge = agent.sales?.sampleAccepted
+            ? { ...SAMPLE_CAMPAIGN_OFFER, packages: [], defaultPackageId: '' }
+            : { ...await loadSalesKnowledge(), ...(agent.recoveryOffer ? { recoveryOffer: agent.recoveryOffer } : {}) };
           const conversationContext = await loadConversationContext({ leadRef, history: agent.history || [] });
           const awaitingApproval = !failedAudio && Boolean(agent.confirmationHash) && !missingBriefQuestion(normalizeConversationBrief(agent.brief, agent.images || []))
             && !hasNewImage && (agent.confirmationHash === currentHash || (agent.status === 'awaiting_confirmation' && agent.history?.at(-1)?.text === briefSummary(agent.brief)));
@@ -486,6 +496,7 @@ export function createSampleConversationAgent({ db, send, generate, extract = ex
           'sampleAgent.updatedAt': new Date(now()), 'sampleAgent.error': '',
           'sampleAgent.pauseReason': turn.action === 'handoff' ? (turn.sales ? 'website_sales_advisor_required' : 'other_service_or_human_conversation') : '',
           'sampleAgent.audioMomentsSent': [...new Set([...(agent.audioMomentsSent || []), ...(sentAudioMoment ? [sentAudioMoment] : [])])],
+          ...(turn.nextMode ? { 'sampleAgent.mode': turn.nextMode } : {}),
           ...(turn.sales ? { 'sampleAgent.sales': turn.sales, ...(turn.sales.contactName ? { nombre: turn.sales.contactName } : {}),
             ...(turn.action === 'handoff' ? { salesBrainMode: 'copilot' } : {}) } : {}),
           ...(generation ? { 'sampleAgent.negocioId': generation.negocioId } : {}),

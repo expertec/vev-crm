@@ -56,10 +56,49 @@ test('el modelo recibe información de la agencia y el anuncio, sin paquetes ant
   const result = await extractWebsiteSalesTurn({ sales: { contactName: 'Ana' }, text: '¿Dónde están?' }, async (_path, body) => {
     assert.match(body.instructions, /Ciudad Mante/);
     assert.match(body.instructions, /Correos corporativos ilimitados/);
-    assert.match(body.instructions, /No generes ni ofrezcas muestras/);
+    assert.match(body.instructions, /ofrécelas solo en la etapa de cierre/);
     assert.match(body.instructions, /no reiniciar el plazo/);
     assert.match(body.instructions, /Quisiera tener un catálogo en línea y poder subir productos/);
     return { output_text: JSON.stringify({ contactName: '', companyName: '', activity: '', objective: '', reply: 'Estamos en Ciudad Mante y atendemos todo México.', wantsPremium: false, needsHuman: false, stop: false }) };
   });
   assert.equal(result.contactName, 'Ana');
+});
+
+test('al preguntar cómo iniciar ofrece muestra opcional con anticipo exacto del plan elegido', () => {
+  for (const [selectedPlan, amount] of [['basic', '$495'], ['premium', '$845']]) {
+    const result = turn({ contactName: 'Adrián', activity: 'Cercas de metal', objective: 'Catálogo', basicExamplesSent: true, selectedPlan }, {
+      nextStep: 'start', needsHuman: true, handoffReason: 'purchase',
+    });
+    assert.equal(result.action, 'ask');
+    assert.equal(result.sales.sampleOfferSent, true);
+    assert.match(result.reply, /anticipo del 50%/);
+    assert.ok(result.reply.includes(amount));
+    assert.match(result.reply, /muestra gratuita.*¿Te gustaría verla/s);
+    assert.deepEqual(result.messages, []);
+  }
+});
+test('ver Premium no cambia el anticipo del Básico sin elegir ese plan', () => {
+  const result = turn({ contactName: 'Ana', basicExamplesSent: true, premiumExamplesSent: true }, { nextStep: 'start' });
+  assert.match(result.reply, /\$495/);
+  assert.doesNotMatch(result.reply, /\$845/);
+});
+test('aceptar muestra requiere invitación previa, y el rechazo permite continuar con el anticipo', () => {
+  const sales = { contactName: 'Ana', activity: 'Florería', objective: 'Vender', basicExamplesSent: true };
+  assert.equal(turn(sales, { nextStep: 'accept_sample' }).action, 'ask');
+  const offered = turn(sales, { nextStep: 'start' });
+  const accepted = turn(offered.sales, { nextStep: 'accept_sample' });
+  assert.equal(accepted.action, 'start_sample');
+  assert.equal(accepted.sales.sampleAccepted, true);
+  const declined = turn(offered.sales, { nextStep: 'decline_sample' });
+  assert.equal(declined.action, 'handoff');
+  assert.equal(declined.sales.sampleDeclined, true);
+  assert.match(declined.reply, /anticipo del 50%: \$495/);
+  assert.doesNotMatch(declined.reply, /muestra gratuita/);
+  assert.notEqual(turn(declined.sales, { nextStep: 'start' }).sales.sampleAccepted, true);
+});
+test('pago directo, humano y cancelación tienen prioridad sobre la invitación a muestra', () => {
+  const sales = { contactName: 'Ana', basicExamplesSent: true, sampleOfferSent: true };
+  assert.equal(turn(sales, { nextStep: 'pay' }).action, 'handoff');
+  assert.equal(turn(sales, { nextStep: 'accept_sample', needsHuman: true, handoffReason: 'explicit_human' }).action, 'handoff');
+  assert.equal(turn(sales, { nextStep: 'accept_sample', stop: true }).action, 'pause');
 });
