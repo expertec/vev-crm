@@ -5,3 +5,17 @@ export function companyTrustReply(name = '') {
   return `Claro${name ? `, ${name}` : ''}. Aquí puedes conocernos y revisar nuestra trayectoria:\n${COMPANY_ABOUT_URL}`;
 }
 export const COMPANY_TRUST_INSTRUCTIONS = `CONFIANZA: Si pregunta quiénes somos, cómo saber que somos reales o qué le permite confiar, responde en una o dos frases y comparte nuestra página oficial ${COMPANY_ABOUT_URL}. Ofrece una forma concreta de conocernos, sin enumerar toda la presentación, presionar para pagar ni retomar el cuestionario mientras esta duda esté pendiente. No inventes certificaciones, reseñas, garantías, testimonios ni contenido de esa página. Una duda normal de confianza antes de contratar puede responderse directamente; una reclamación o un pago pendiente de verificar sí requiere revisión.`;
+
+export const CONVERSATION_CONTINUITY_INSTRUCTIONS = `CONTINUIDAD DE ATENCIÓN: La conversación comercial continúa con Sergio por este mismo WhatsApp. Una revisión interna no es un cambio de interlocutor. Nunca anuncies «te paso con una persona del equipo», «te transfiero», «te canalizo con otro asesor» ni inventes que alguien más va a contactar al cliente. Si faltan condiciones verificadas de otro servicio, mantén la revisión interna y responde brevemente en primera persona: «Reviso ese detalle y seguimos por aquí». En reply para needsHuman/handoff puedes reconocer lo que necesita, sin inventar precios, plazos ni condiciones. Si pide acompañamiento para publicidad además de la página, reconoce esa necesidad sin volver a venderle solo la web. Ejemplo: «Entiendo, Marcos. Reviso una propuesta para tu página y el acompañamiento que necesitas. Seguimos por aquí». Si dice que lo considerará y se despide, respeta su pausa sin forzar una pregunta de cierre. Una solicitud explícita de atención personal o una comprobación de pago sigue requiriendo revisión; cambia la redacción, no esas medidas de control. Responde con honestidad si pregunta por la automatización.`;
+
+export function customerReviewReply({ name = '', reason = '', reply = '', context = '' } = {}) {
+  const personal = name ? `, ${name}` : '';
+  if (reason === 'paid_claim') return `Claro${personal}. Reviso el estado de tu pago y seguimos por aquí.`;
+  const raw = String(reply || '').trim();
+  const announcesTransfer = /(?:te|le|lo|la)\s+(?:voy a\s+)?(?:paso|pasar|derivo|derivar|transfiero|transferir|canalizo|canalizar)|(?:otro|otra|un|una)\s+(?:asesor|asesora|persona|agente|ejecutivo)|poner(?:te)? en contacto|(?:te contactar[aá]|se pondr[aá] en contacto)/i.test(raw);
+  const acknowledgesReview = /reviso|voy a revisar|revisar[eé]|d[eé]jame revisar|revisamos/i.test(raw);
+  if (raw && raw.length <= 500 && acknowledgesReview && !announcesTransfer && !/[0-9$€%]|https?:\/\//i.test(raw)) return raw;
+  if (reason === 'other_service' && /publicidad|redes sociales|anuncios/i.test(context)) return `Entiendo${personal}. Reviso una propuesta para tu página y el acompañamiento en publicidad que buscas. Seguimos por aquí.`;
+  if (reason === 'other_service') return `Entiendo${personal}. Reviso lo que necesitas para proponerte una opción acorde con tu negocio. Seguimos por aquí.`;
+  return `Claro${personal}. Reviso tu consulta para darte una respuesta precisa. Seguimos por aquí.`;
+}

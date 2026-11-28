@@ -36,6 +36,19 @@ function uploadForm(enabled = true) {
   return form;
 }
 
+test('el panel guarda y activa una grabación para diferencias entre planes', async () => {
+  const h = harness(), form = uploadForm(true);
+  form.set('title', 'Diferencia entre planes');
+  form.set('script', 'El Pro permite una presentación más amplia con más secciones personalizadas.');
+  assert.equal((await h.dispatch('post', { moment: 'plan_comparison', form })).status, 200);
+  const options = await loadSampleFlowAudioOptions(h.db);
+  assert.equal(options[0].moment, 'plan_comparison');
+  const sends = [];
+  const send = createSampleFlowAudioSender({ db: h.db, bucket: h.bucket, sendAudio: async (...args) => sends.push(args) });
+  assert.equal(await send({ leadId: 'marcos', moment: 'plan_comparison' }), true);
+  assert.equal(sends[0][2].ptt, true);
+});
+
 test('permite grabar y activar confianza para responder con audio desde el panel', async () => {
   const h = harness(), form = uploadForm(true);
   form.set('title', 'Confianza / quiénes somos');

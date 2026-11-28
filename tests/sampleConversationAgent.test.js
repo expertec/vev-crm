@@ -6,6 +6,110 @@ import { isWebsiteCampaignIntro } from '../utils/websiteCampaignContext.js';
 import { WEBSITE_SALES_MODE, WEBSITE_WELCOME, extractWebsiteSalesTurn } from '../services/websiteSalesConversation.js';
 import { createSampleFlowAudioSender, loadSampleFlowAudioOptions } from '../services/sampleAgentAudioLibrary.js';
 
+test('Marcos recibe muestra por duda de diseño y publicidad sin pausar ni perder la revisión al aceptarla', async () => {
+  const text = 'Los ejemplos se parecen a plantillas; quiero ver mi propia página y que me acompañen con la publicidad.';
+  const decisions = [
+    { sampleOpportunity: 'design_doubt', nextStep: 'offer_sample', advertisingSupportRequested: true, needsHuman: true, handoffReason: 'other_service' },
+    { nextStep: 'accept_sample' },
+  ];
+  let briefCalls = 0;
+  const s = setup(async ({ brief, message }) => {
+    briefCalls++;
+    assert.equal(message.advertisingReviewPending, true);
+    assert.equal(message.text, 'Remolques Marcos');
+    return { brief: normalizeConversationBrief({ ...brief, companyName: 'Remolques Marcos' }), action: 'ask', reply: '¿Qué productos o servicios quieres mostrar?' };
+  }, async () => text, { extractSales: async () => decisions.shift() });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': {
+    contactName: 'Marcos', activity: 'Venta de carrocerías y remolques', objective: 'Catálogo y cotizaciones', basicExamplesSent: true, premiumExamplesSent: true,
+  }, 'sampleAgent.history': [{ role: 'assistant', text: '¿Qué te parecieron los ejemplos?' }] });
+  await s.receive('', 'visual-ad-opportunity', { mediaType: 'audio', mediaUrl: 'https://example.com/marcos.ogg' });
+  let lead = (await s.leadRef.get()).data();
+  assert.equal(lead.sampleAgent.enabled, true);
+  assert.equal(lead.sampleAgent.status, 'collecting');
+  assert.equal(lead.sampleAgent.review.reason, 'advertising_support');
+  assert.equal(lead.sampleAgent.review.status, 'pending');
+  assert.equal(lead.sampleAgent.review.customerMessage, text);
+  assert.match(s.replies[0], /muestra gratuita.*publicidad/s);
+  assert.doesNotMatch(s.replies[0], /anticipo|te paso|asesor|\$/i);
+  assert.equal(s.jobs.length, 0);
+  await s.receive('Sí, quiero verla', 'accept-visual-sample');
+  lead = (await s.leadRef.get()).data();
+  assert.equal(lead.sampleAgent.mode, 'sample_brief');
+  assert.equal(lead.sampleAgent.enabled, true);
+  assert.equal(lead.sampleAgent.brief.activity, 'Venta de carrocerías y remolques');
+  assert.equal(lead.sampleAgent.brief.objective, 'Catálogo y cotizaciones');
+  assert.equal(lead.sampleAgent.sales.sampleAccepted, true);
+  assert.equal(lead.sampleAgent.review.reason, 'advertising_support');
+  assert.equal(lead.sampleAgent.review.customerMessage, text);
+  assert.match(s.replies[1], /¿Cómo se llama tu negocio/);
+  assert.equal(briefCalls, 0);
+  await s.receive('Remolques Marcos', 'visual-sample-business-name');
+  assert.equal(briefCalls, 1);
+  assert.equal((await s.leadRef.get()).data().sampleAgent.review.reason, 'advertising_support');
+  assert.equal(s.jobs.length, 0);
+  assert.deepEqual(s.errors, []);
+});
+
+test('Marcos pide página y gestión de publicidad: conserva contexto, acusa revisión en primera persona y pausa internamente', async () => {
+  let calls = 0;
+  const customerMessage = 'Necesito que me lleven de la mano con la página y la publicidad en redes sociales. Lo voy a considerar, gracias.';
+  const s = setup(async () => { throw Error('No debe reiniciar el brief'); }, async () => customerMessage, {
+    extractSales: async ({ text }) => {
+      calls++; assert.equal(text, customerMessage);
+      return { contactName: 'Marcos', activity: 'Venta de carrocerías y remolques', objective: 'Catálogo y acompañamiento para gestionar publicidad en redes sociales',
+        needsHuman: true, handoffReason: 'other_service', reply: 'Te paso con una persona del equipo para continuar con tu solicitud.' };
+    },
+  });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': {
+    contactName: 'Marcos', activity: 'Venta de carrocerías y remolques', objective: 'Catálogo y cotizaciones', basicExamplesSent: true, premiumExamplesSent: true,
+  }, 'sampleAgent.history': [{ role: 'assistant', text: '¿Qué te parecieron los ejemplos?' }] });
+  await s.receive('', 'marcos-ad-support', { mediaType: 'audio', mediaUrl: 'https://example.com/marcos.ogg' });
+  const lead = (await s.leadRef.get()).data();
+  assert.equal(s.replies.length, 1);
+  assert.match(s.replies[0], /Entiendo, Marcos.*Reviso una propuesta.*publicidad/s);
+  assert.doesNotMatch(s.replies[0], /te paso|persona del equipo|otro asesor|¿/i);
+  assert.equal(lead.sampleAgent.status, 'paused');
+  assert.equal(lead.sampleAgent.enabled, false);
+  assert.equal(lead.salesBrainMode, 'copilot');
+  assert.equal(lead.sampleAgent.review.status, 'pending');
+  assert.equal(lead.sampleAgent.review.reason, 'other_service');
+  assert.equal(lead.sampleAgent.review.customerMessage, customerMessage);
+  assert.match(lead.sampleAgent.sales.objective, /publicidad/);
+  assert.equal(s.jobs.length, 0);
+  await s.agent.resume();
+  assert.equal(s.replies.length, 1);
+  assert.equal(calls, 1);
+  assert.deepEqual(s.errors, []);
+});
+
+test('diferencia entre planes usa el audio configurado una vez, con precios y duda publicitaria por escrito', async () => {
+  for (const audioWorks of [true, false]) {
+    let audioSends = 0;
+    const s = setup(async () => { throw Error('No debe iniciar muestra'); }, undefined, {
+      extractSales: async () => ({ planComparison: true, asksAboutAdvertising: true }),
+      loadAudioOptions: async () => [{ moment: 'plan_comparison', script: 'Con el Básico presentas tu catálogo; el Pro permite una presentación más amplia con más secciones personalizadas.' }],
+      sendFlowAudio: async ({ moment }) => { assert.equal(moment, 'plan_comparison'); audioSends++; return audioWorks; },
+    });
+    await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': { contactName: 'Marcos', basicExamplesSent: true, premiumExamplesSent: true },
+      'sampleAgent.history': [{ role: 'assistant', text: '¿Cuál se parece más a lo que necesitas?' }] });
+    await s.receive('Qué diferencia hay de uno al otro, ¿más publicidad?', 'marcos-plans');
+    assert.equal(audioSends, 1);
+    assert.equal(s.replies.length, 1);
+    assert.match(s.replies[0], /\$990.*\$1,690.*\$590/s);
+    assert.match(s.replies[0], /publicidad se trabaja por separado/);
+    if (audioWorks) assert.doesNotMatch(s.replies[0], /presentación más amplia/);
+    else assert.match(s.replies[0], /presentación más amplia/);
+    assert.equal((await s.leadRef.get()).data().sampleAgent.sales.selectedPlan, undefined);
+    if (audioWorks) {
+      await s.receive('Recuérdame qué cambia entre los planes', 'marcos-plans-again');
+      assert.equal(audioSends, 1);
+      assert.match(s.replies[1], /presentación más amplia/);
+    }
+    assert.equal(s.jobs.length, 0);
+    assert.deepEqual(s.errors, []);
+  }
+});
+
 test('la bienvenida activa guardada en la biblioteca pasa por el emisor real de audios', async () => {
   const deliveries = [];
   const s = setup(async () => { throw Error('No debe iniciar muestra'); }, undefined, {

@@ -13,6 +13,20 @@ function fixture(overrides = {}) {
   const agent=createClosingAgent({ db:h.db, store:{ get:async()=>cfg }, bucket:{file:path=>({getSignedUrl:async()=>['https://storage.example/'+path]})}, send:async(...args)=>sends.push(args), sendImage:async(...args)=>assets.push(args), sendAudio:async(...args)=>assets.push(args), cancelSequences:async()=>{}, preparePayment:async(id,body)=>{payments.push(body);return {requestId:'pay'};}, sendPayment:async(...args)=>sends.push(args), now:()=>clock, loadRecent:async()=>[], interpret:async()=>({action:'payment',method:'card',email:'',customerName:'',resumeAt:''}), ...overrides });
   return {...h,agent,sends,payments,assets,ref:h.db.collection('leads').doc('a'),advance:ms=>{clock+=ms;},setConfig:c=>{cfg=c;}};
 }
+
+test('revisión en cierre mantiene interlocutor y registra pendiente sin generar pagos', async () => {
+ const h=fixture({interpret:async()=>({action:'handoff',method:'',reply:'Te paso con otro asesor.',email:'',customerName:'',resumeAt:''})});
+ await h.agent.start(h.ref);
+ await h.agent.receive({leadRef:h.ref,message:{content:'Necesito una propuesta con publicidad y acompañamiento'},messageId:'review-continuity'});
+ h.advance(9000);await h.agent.tick();
+ assert.equal(h.sends.length,1);
+ assert.match(h.sends[0][1],/Reviso tu consulta/);
+ assert.doesNotMatch(h.sends[0][1],/te paso|asesor|otra persona/i);
+ assert.equal(h.read('leads/a').closing.state,'handoff');
+ assert.equal(h.read('leads/a').closing.review.status,'pending');
+ assert.equal(h.read('ClosingJobs/a'),undefined);
+ assert.equal(h.payments.length,0);
+});
 test('ofertas validan anticipo, vigencia, archivos y configuración incompleta',()=>{
  assert.throws(()=>sanitizeClosingConfig({offers:[{...offer,depositCents:100000}]}));
  assert.throws(()=>sanitizeClosingConfig({enabled:true,defaultOfferId:'none',offers:[offer]}));

@@ -3,6 +3,73 @@ import assert from 'node:assert/strict';
 import { WEBSITE_CAMPAIGN, WEBSITE_WELCOME, buildWebsiteSalesTurn, extractWebsiteSalesTurn } from '../services/websiteSalesConversation.js';
 
 const turn = (sales, decision = {}, extra = {}) => buildWebsiteSalesTurn({ agent: { version: 'v1', sales, history: [{ role: 'assistant', text: WEBSITE_WELCOME }], ...extra }, decision, images: [], batchKey: 'batch' });
+
+test('oportunidad de muestra se aplica a cualquier negocio conocido que ya revisó ejemplos', () => {
+  for (const activity of ['Carrocerías y remolques', 'Florería', 'Despacho contable', 'Tienda de aceites']) {
+    for (const sampleOpportunity of ['design_doubt', 'visualize_business']) {
+      const sales = { contactName: 'Cliente', activity, objective: 'Catálogo y cotizaciones', basicExamplesSent: true, premiumExamplesSent: true };
+      const result = turn(sales, { nextStep: 'offer_sample', sampleOpportunity });
+      assert.equal(result.action, 'ask');
+      assert.match(result.reply, /muestra gratuita.*tu negocio/s);
+      assert.match(result.reply, /¿Te gustaría que empecemos por la muestra/);
+      assert.doesNotMatch(result.reply, /anticipo|\$|te paso|asesor/i);
+      assert.equal(result.sales.sampleOfferSent, true);
+      assert.equal(result.sales.sampleOfferReason, sampleOpportunity);
+      assert.equal(result.sales.sampleAccepted, undefined);
+      assert.equal(result.payment, undefined);
+      assert.equal(turn(result.sales, { nextStep: 'accept_sample' }).action, 'start_sample');
+    }
+  }
+});
+test('muestra por diseño no se dispara en bienvenida, dudas normales, rechazos ni pagos directos', () => {
+  const qualified = { contactName: 'Ana', activity: 'Florería', objective: 'Catálogo', basicExamplesSent: true };
+  for (const sales of [{}, { contactName: 'Ana' }, { ...qualified, basicExamplesSent: false }, { ...qualified, sampleDeclined: true }, { ...qualified, sampleOfferSent: true }]) {
+    const result = turn(sales, { nextStep: 'offer_sample', sampleOpportunity: 'design_doubt' });
+    assert.doesNotMatch(result.reply, /te propongo preparar una muestra gratuita/);
+  }
+  assert.doesNotMatch(turn(qualified, { sampleOpportunity: 'none', reply: 'Con gusto.' }).reply, /muestra gratuita/);
+  assert.doesNotMatch(turn(qualified, { sampleOpportunity: 'design_doubt', nextStep: 'pay' }).reply, /muestra gratuita/);
+  assert.equal(turn(qualified, { sampleOpportunity: 'design_doubt', stop: true }).action, 'pause');
+  assert.equal(turn(qualified, { sampleOpportunity: 'design_doubt', needsHuman: true, handoffReason: 'explicit_human' }).action, 'handoff');
+  assert.equal(turn(qualified, { sampleOpportunity: 'design_doubt', nextStep: 'paid_claim' }).action, 'handoff');
+});
+test('necesidad visual y publicidad mantiene muestra activa y revisión publicitaria separada', () => {
+  const sales = { contactName: 'Marcos', activity: 'Carrocerías y remolques', objective: 'Catálogo y publicidad', basicExamplesSent: true };
+  const result = turn(sales, { sampleOpportunity: 'design_doubt', advertisingSupportRequested: true, needsHuman: true, handoffReason: 'other_service' });
+  assert.equal(result.action, 'ask');
+  assert.equal(result.reviewPending, 'advertising_support');
+  assert.match(result.reply, /muestra gratuita/);
+  assert.match(result.reply, /revisar el acompañamiento en publicidad/);
+  const declined = turn(result.sales, { nextStep: 'decline_sample' });
+  assert.equal(declined.sales.sampleDeclined, true);
+  assert.equal(declined.action, 'ask');
+  assert.doesNotMatch(declined.reply, /anticipo|OXXO|muestra gratuita/);
+  assert.doesNotMatch(turn(declined.sales, { sampleOpportunity: 'design_doubt' }).reply, /te propongo preparar una muestra/);
+});
+test('una duda real de diseño puede acompañar la comparación, sin ofrecer muestra en comparaciones simples', () => {
+  const sales = { contactName: 'Ana', activity: 'Florería', objective: 'Catálogo', basicExamplesSent: true };
+  const visual = turn(sales, { planComparison: true, sampleOpportunity: 'design_doubt' });
+  assert.match(visual.reply, /más secciones personalizadas/);
+  assert.match(visual.reply, /muestra gratuita/);
+  assert.doesNotMatch(turn(sales, { planComparison: true, sampleOpportunity: 'none' }).reply, /muestra gratuita/);
+});
+
+test('Marcos recibe comparación útil sin escogerle un plan ni iniciar pago o muestra', () => {
+  const sales = { contactName: 'Marcos', activity: 'Venta de carrocerías y remolques', basicExamplesSent: true, premiumExamplesSent: true, paymentStage: 'method' };
+  const result = turn(sales, { planComparison: true, asksAboutAdvertising: true, nextStep: 'pay', selectedPlan: 'basic', needsHuman: true, handoffReason: 'unverified_terms' });
+  assert.equal(result.action, 'ask');
+  assert.match(result.reply, /presentación más amplia/);
+  assert.match(result.reply, /publicidad se trabaja por separado/);
+  assert.match(result.reply, /\$990.*\$1,690.*\$590/s);
+  assert.doesNotMatch(result.reply, /No es más publicidad|Básico te funciona|plantilla|campañas incluidas|¿Te gustaría avanzar/);
+  assert.equal(result.sales.selectedPlan, undefined);
+  assert.equal(result.payment, undefined);
+  assert.deepEqual(result.messages, []);
+});
+test('comparar planes no añade una exclusión de publicidad si no se preguntó por ella', () => {
+  const result = turn({ contactName: 'Marcos' }, { planComparison: true });
+  assert.doesNotMatch(result.reply, /publicidad|anuncios/);
+});
 test('Andrés recibe una respuesta breve y el enlace oficial antes de seguir con venta o pago', () => {
   const result = turn({ contactName: 'Andres', activity: 'Reventa', objective: 'Tienda online', basicExamplesSent: true, paymentStage: 'method' }, {
     trustConcern: true, needsHuman: true, handoffReason: 'unverified_terms', reply: 'Una explicación muy larga del negocio.',
@@ -73,7 +140,7 @@ test('el modelo recibe información de la agencia y el anuncio, sin paquetes ant
   const result = await extractWebsiteSalesTurn({ sales: { contactName: 'Ana' }, text: '¿Dónde están?' }, async (_path, body) => {
     assert.match(body.instructions, /Ciudad Mante/);
     assert.match(body.instructions, /Correos corporativos ilimitados/);
-    assert.match(body.instructions, /ofrécelas solo en la etapa de cierre/);
+    assert.match(body.instructions, /MUESTRA SEGÚN LA NECESIDAD/);
     assert.match(body.instructions, /no reiniciar el plazo/);
     assert.match(body.instructions, /Quisiera tener un catálogo en línea y poder subir productos/);
     return { output_text: JSON.stringify({ contactName: '', companyName: '', activity: '', objective: '', reply: 'Estamos en Ciudad Mante y atendemos todo México.', wantsPremium: false, needsHuman: false, stop: false }) };
