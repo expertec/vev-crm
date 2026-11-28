@@ -4,6 +4,72 @@ import { createSampleConversationAgent, createSampleConversationContextLoader, n
 import { shouldBlockSequenceByLeadContext } from '../utils/sequenceTriggerGuards.js';
 import { isWebsiteCampaignIntro } from '../utils/websiteCampaignContext.js';
 import { WEBSITE_SALES_MODE, WEBSITE_WELCOME, extractWebsiteSalesTurn } from '../services/websiteSalesConversation.js';
+import { createSampleFlowAudioSender, loadSampleFlowAudioOptions } from '../services/sampleAgentAudioLibrary.js';
+
+test('la bienvenida activa guardada en la biblioteca pasa por el emisor real de audios', async () => {
+  const deliveries = [];
+  const s = setup(async () => { throw Error('No debe iniciar muestra'); }, undefined, {
+    extractSales: async () => ({ reply: '' }),
+    loadAudioOptions: () => loadSampleFlowAudioOptions(s.db),
+    sendFlowAudio: options => createSampleFlowAudioSender({ db: s.db,
+      bucket: { file: path => ({ getSignedUrl: async () => [`https://storage.googleapis.com/test/${path}`] }) },
+      sendAudio: async (...args) => deliveries.push(args),
+    })(options),
+  });
+  s.db.rows.set('sampleAgentAudios/welcome', { enabled: true, script: 'Qué tal, te saluda Sergio de Negocios Web.', storagePath: 'sample-agent-audio/welcome/12345678-1234-1234-1234-123456789abc.ogg' });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE });
+  await s.receive('Quiero una web', 'recorded-welcome');
+  assert.equal(deliveries.length, 1);
+  assert.equal(deliveries[0][0], 'test');
+  assert.equal(deliveries[0][2].ptt, true);
+  assert.deepEqual(s.replies, ['¿Con quién tengo el gusto?']);
+  assert.equal((await s.leadRef.get()).data().sampleAgent.lastAudioDelivery.status, 'sent');
+  assert.deepEqual(s.errors, []);
+});
+
+test('bienvenida desactivada y error de envío quedan registrados para revisar desde el CRM', async () => {
+  for (const enabled of [false, true]) {
+    const s = setup(async () => { throw Error('No debe iniciar muestra'); }, undefined, {
+      extractSales: async () => ({ reply: '' }),
+      loadAudioOptions: async () => enabled ? [{ moment: 'welcome', script: WEBSITE_WELCOME }] : [],
+      sendFlowAudio: async () => { throw Error('No se pudo descargar el archivo de audio'); },
+    });
+    await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE });
+    await s.receive('Quiero una web', `audio-diagnostic-${enabled}`);
+    const delivery = (await s.leadRef.get()).data().sampleAgent.lastAudioDelivery;
+    assert.equal(delivery.status, enabled ? 'failed' : 'unavailable');
+    assert.match(delivery.reason, enabled ? /descargar el archivo/ : /bienvenida activa/);
+    assert.deepEqual(s.replies, [WEBSITE_WELCOME]);
+  }
+});
+
+test('confianza usa audio aprobado una sola vez y siempre conserva Nosotros por escrito', async () => {
+  for (const audioWorks of [true, false]) {
+    let sends = 0;
+    const script = 'Somos Negocios Web. Te comparto nuestra página para que nos conozcas.';
+    const s = setup(async () => { throw Error('No debe iniciar muestra'); }, undefined, {
+      extractSales: async () => ({ trustConcern: true }),
+      loadAudioOptions: async () => [{ moment: 'trust', script }],
+      sendFlowAudio: async ({ moment }) => { assert.equal(moment, 'trust'); sends++; return audioWorks; },
+    });
+    await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': { contactName: 'Andres', basicExamplesSent: true },
+      'sampleAgent.history': [{ role: 'assistant', text: '¿Algo así te serviría?' }] });
+    await s.receive('Que me hace confiar y que seas real?', 'andres-trust');
+    assert.equal(sends, 1);
+    assert.equal(s.replies.length, 1);
+    assert.match(s.replies[0], /https:\/\/negociosweb.mx\/nosotros/);
+    if (audioWorks) assert.equal(s.replies[0], 'https://negociosweb.mx/nosotros');
+    else assert.match(s.replies[0], /Claro, Andres/);
+    assert.equal((await s.leadRef.get()).data().sampleAgent.enabled, true);
+    if (audioWorks) {
+      await s.receive('¿Dónde puedo conocerlos?', 'andres-trust-again');
+      assert.equal(sends, 1);
+      assert.match(s.replies[1], /Claro, Andres/);
+    }
+    assert.equal(s.jobs.length, 0);
+    assert.deepEqual(s.errors, []);
+  }
+});
 
 test('el texto prellenado de campaña recibe solo bienvenida, sin corregir anualidad ni adelantar el paquete', async () => {
   const intro = 'Hola, tengo un negocio y quiero información sobre la página web de $990 al año.';
@@ -104,8 +170,8 @@ test('nueva campaña guarda nombre, presenta Básico primero y nunca genera una 
   assert.equal(step, 5);
 });
 
-test('nueva campaña no usa el audio antiguo de muestras y usa la nueva bienvenida una sola vez', async () => {
-  for (const script of ['Te ayudo con tu muestra. ¿Cómo se llama tu negocio?', WEBSITE_WELCOME]) {
+test('nueva campaña prioriza la bienvenida configurada sin exigir frases exactas y la envía una vez', async () => {
+  for (const script of ['Hola, soy Sergio de Negocios Web.', 'Hola, dime cómo te llamas.', WEBSITE_WELCOME]) {
     let audioCount = 0;
     const s = setup(async () => { throw Error('No debe recopilar una muestra'); }, undefined, {
       extractSales: async () => ({ reply: '' }),
@@ -114,10 +180,11 @@ test('nueva campaña no usa el audio antiguo de muestras y usa la nueva bienveni
     });
     await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE });
     await s.receive('Hola', 'sales-welcome');
-    assert.equal(audioCount, script === WEBSITE_WELCOME ? 1 : 0);
-    assert.deepEqual(s.replies, script === WEBSITE_WELCOME ? [] : [WEBSITE_WELCOME]);
+    assert.equal(audioCount, 1);
+    assert.deepEqual(s.replies, script === 'Hola, soy Sergio de Negocios Web.' ? ['¿Con quién tengo el gusto?'] : []);
+    assert.equal((await s.leadRef.get()).data().sampleAgent.lastAudioDelivery.status, 'sent');
     await s.receive('Hola otra vez', 'sales-second');
-    assert.equal(audioCount, script === WEBSITE_WELCOME ? 1 : 0);
+    assert.equal(audioCount, 1);
     assert.deepEqual(s.errors, []);
   }
 });

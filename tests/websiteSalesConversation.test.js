@@ -3,6 +3,18 @@ import assert from 'node:assert/strict';
 import { WEBSITE_CAMPAIGN, WEBSITE_WELCOME, buildWebsiteSalesTurn, extractWebsiteSalesTurn } from '../services/websiteSalesConversation.js';
 
 const turn = (sales, decision = {}, extra = {}) => buildWebsiteSalesTurn({ agent: { version: 'v1', sales, history: [{ role: 'assistant', text: WEBSITE_WELCOME }], ...extra }, decision, images: [], batchKey: 'batch' });
+test('Andrés recibe una respuesta breve y el enlace oficial antes de seguir con venta o pago', () => {
+  const result = turn({ contactName: 'Andres', activity: 'Reventa', objective: 'Tienda online', basicExamplesSent: true, paymentStage: 'method' }, {
+    trustConcern: true, needsHuman: true, handoffReason: 'unverified_terms', reply: 'Una explicación muy larga del negocio.',
+  });
+  assert.equal(result.action, 'ask');
+  assert.match(result.reply, /Claro, Andres/);
+  assert.match(result.reply, /https:\/\/negociosweb.mx\/nosotros/);
+  assert.ok(result.reply.length < 160);
+  assert.deepEqual(result.messages, []);
+  assert.equal(result.payment, undefined);
+  assert.equal(result.sales.trustInfoShared, true);
+});
 test('campaña distingue pago inicial, renovación y anuncio de 24 horas', () => {
   assert.equal(WEBSITE_CAMPAIGN.price, '$990 MXN');
   assert.equal(WEBSITE_CAMPAIGN.renewal, '$590 MXN al año, sin aumento');

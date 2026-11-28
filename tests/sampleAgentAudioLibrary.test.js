@@ -36,6 +36,19 @@ function uploadForm(enabled = true) {
   return form;
 }
 
+test('permite grabar y activar confianza para responder con audio desde el panel', async () => {
+  const h = harness(), form = uploadForm(true);
+  form.set('title', 'Confianza / quiénes somos');
+  form.set('script', 'Somos Negocios Web. Te comparto nuestra página para que nos conozcas.');
+  assert.equal((await h.dispatch('post', { moment: 'trust', form })).status, 200);
+  const options = await loadSampleFlowAudioOptions(h.db);
+  assert.equal(options[0].moment, 'trust');
+  const sends = [];
+  const send = createSampleFlowAudioSender({ db: h.db, bucket: h.bucket, sendAudio: async (...args) => sends.push(args) });
+  assert.equal(await send({ leadId: 'andres', moment: 'trust' }), true);
+  assert.equal(sends[0][2].ptt, true);
+});
+
 test('protege la biblioteca: solo administradores activos pueden subir o activar audios', async () => {
   assert.equal(canManageSampleAudios({ role: 'superAdmin' }), true);
   assert.equal(canManageSampleAudios({ role: 'admin', active: false }), false);

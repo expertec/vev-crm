@@ -8,7 +8,7 @@ import path from 'node:path';
 import ffmpegInstaller from '@ffmpeg-installer/ffmpeg';
 import ffprobeInstaller from '@ffprobe-installer/ffprobe';
 
-export const SAMPLE_AUDIO_MOMENTS = ['welcome', 'business', 'objective', 'services', 'branding', 'photos', 'confirmation', 'generating'];
+export const SAMPLE_AUDIO_MOMENTS = ['welcome', 'trust', 'business', 'objective', 'services', 'branding', 'photos', 'confirmation', 'generating'];
 export const SAMPLE_MANUAL_AUDIO_MOMENTS = ['reactivation'];
 const allMoments = [...SAMPLE_AUDIO_MOMENTS, ...SAMPLE_MANUAL_AUDIO_MOMENTS];
 const collectionName = 'sampleAgentAudios';

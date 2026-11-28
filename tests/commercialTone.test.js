@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { COMMERCIAL_TONE_INSTRUCTIONS } from '../services/commercialTone.js';
 import { extractWebsiteSalesTurn } from '../services/websiteSalesConversation.js';
 import { extractConversationBrief, normalizeConversationBrief } from '../services/sampleConversationAgent.js';
-import { interpretClosing, closingReply } from '../services/closingAgent.js';
+import { interpretClosing, closingReply, conversationalClosingReply } from '../services/closingAgent.js';
 
 test('la duda de Adrián se responde con valor concreto durante venta, muestra y cierre', async () => {
   const request = output => async (_resource, body) => {
@@ -21,4 +21,10 @@ test('la respuesta alternativa de Google explica beneficios sin añadir objecion
   assert.match(reply, /presencia propia/);
   assert.match(reply, /consultar o cotizar/);
   assert.doesNotMatch(reply, /no podemos|no garantiza|no incluye|ventas aseguradas/i);
+});
+
+test('cierre comparte Nosotros al resolver confianza sin bloquear el enlace oficial', () => {
+  const reply = conversationalClosingReply({ action: 'other', trustConcern: true, reply: 'Respuesta demasiado larga.' }, {}, []);
+  assert.match(reply, /https:\/\/negociosweb.mx\/nosotros/);
+  assert.ok(reply.length < 160);
 });
