@@ -130,18 +130,19 @@ test('audio de Adrián se transcribe, conserva el objetivo y envía Básico sin 
   assert.equal(lead.sampleAgent.enabled, true);
   assert.equal(lead.sampleAgent.status, 'collecting');
   assert.equal(lead.sampleAgent.sales.basicExamplesSent, true);
-  assert.equal(s.replies.length, 3);
+  assert.equal(s.replies.length, 1);
   assert.match(s.replies.join('\n'), /crumamultiservicios/);
-  assert.doesNotMatch(s.replies.join('\n'), /persona del equipo|Premium|ripesa/);
+  assert.doesNotMatch(s.replies.join('\n'), /persona del equipo/);
+  assert.match(s.replies[0], /ripesa/);
   const inbox = await s.leadRef.collection('sampleAgentInbox').get();
   assert.equal(inbox.docs[0].data().transcription, transcript);
   await s.receive('', 'adrian-audio', audio);
   assert.equal(transcriptions, 1);
-  assert.equal(s.replies.length, 3);
+  assert.equal(s.replies.length, 1);
   assert.deepEqual(s.errors, []);
 });
 
-test('nueva campaña guarda nombre, presenta Básico primero y nunca genera una muestra', async () => {
+test('nueva campaña guarda nombre, presenta ambos planes juntos y nunca genera una muestra', async () => {
   let step = 0;
   const decisions = [
     { reply: '' },
@@ -159,11 +160,13 @@ test('nueva campaña guarda nombre, presenta Básico primero y nunca genera una 
   assert.match(s.replies[1], /Ana.*negocio/);
   await s.receive('Mi florería se llama Flores Ana, quiero recibir pedidos', 'sales-3');
   assert.match(s.replies.join('\n'), /crumamultiservicios/);
-  assert.doesNotMatch(s.replies.join('\n'), /ripesa/);
+  assert.match(s.replies[2], /ripesa/);
+  assert.equal((s.replies[2].match(/https:\/\//g) || []).length, 8);
   await s.receive('ok', 'sales-4');
-  assert.doesNotMatch(s.replies.join('\n'), /ripesa/);
+  assert.equal(s.replies.filter(text => text.includes('ripesa')).length, 1);
   await s.receive('Quiero ver el premium con más secciones', 'sales-5');
   assert.match(s.replies.join('\n'), /ripesa/);
+  assert.equal(s.replies.filter(text => text.includes('ripesa')).length, 1);
   assert.equal(s.jobs.length, 0);
   assert.deepEqual(s.errors, []);
   await s.receive('Quiero ver el premium con más secciones', 'sales-5');
@@ -198,9 +201,9 @@ test('ejemplos de venta reanudan desde el último mensaje confirmado sin repetir
   });
   await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.history': [{ role: 'assistant', text: WEBSITE_WELCOME }] });
   await s.receive('Quiero recibir pedidos', 'sales-retry');
-  assert.equal(sent.length, 2);
+  assert.equal(sent.length, 1);
   await s.agent.resume();
-  assert.equal(sent.length, 4);
+  assert.equal(sent.length, 2);
   assert.equal(sent.filter(text => text.includes('Aquí') || text.includes('aquí')).length, 1);
   assert.equal(sent.filter(text => text === 'Sí, el dominio .com está incluido.').length, 1);
   assert.equal((await s.leadRef.get()).data().sampleAgent.sales.basicExamplesSent, true);

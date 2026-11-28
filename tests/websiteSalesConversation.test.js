@@ -27,11 +27,16 @@ test('conserva nombre y espera negocio y objetivo antes de mostrar ejemplos', ()
   assert.match(objective.reply, /Para qué/);
   assert.deepEqual(objective.messages, []);
   const basic = turn({ contactName: 'Ana', activity: 'Florería', objective: 'Vender arreglos' });
-  assert.equal(basic.messages.length, 3);
+  assert.equal(basic.messages.length, 1);
   assert.match(basic.messages.join('\n'), /crumamultiservicios/);
   assert.match(basic.messages.join('\n'), /renovación anual es de \$590/);
-  assert.doesNotMatch(basic.messages.join('\n'), /ripesa|1,690/);
+  assert.match(basic.messages[0], /ripesa.*trevaarquitectura.*tafer-web.*orga-vid/s);
+  assert.match(basic.messages[0], /Pro \/ Premium — \$1,690/);
+  assert.equal((basic.messages[0].match(/https:\/\//g) || []).length, 8);
   assert.equal(basic.sales.basicExamplesSent, true);
+  assert.equal(basic.sales.premiumExamplesSent, true);
+  assert.equal(basic.sales.selectedPlan, undefined);
+  assert.deepEqual(turn(basic.sales, { wantsPremium: true }).messages, []);
 });
 test('no envía Premium después de un ok; lo ofrece por interés explícito después de Básicos', () => {
   const sales = { contactName: 'Ana', activity: 'Florería', objective: 'Vender', basicExamplesSent: true };
