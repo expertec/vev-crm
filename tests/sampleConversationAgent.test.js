@@ -5,6 +5,41 @@ import { shouldBlockSequenceByLeadContext } from '../utils/sequenceTriggerGuards
 import { isWebsiteCampaignIntro } from '../utils/websiteCampaignContext.js';
 import { WEBSITE_SALES_MODE, WEBSITE_WELCOME, extractWebsiteSalesTurn } from '../services/websiteSalesConversation.js';
 
+test('el texto prellenado de campaña recibe solo bienvenida, sin corregir anualidad ni adelantar el paquete', async () => {
+  const intro = 'Hola, tengo un negocio y quiero información sobre la página web de $990 al año.';
+  for (const withAudio of [false, true]) {
+    let audioSends = 0;
+    const s = setup(async () => { throw Error('No debe iniciar muestra'); }, undefined, {
+      extractSales: async () => { throw Error('El saludo de campaña no debe interpretarse como duda comercial'); },
+      loadAudioOptions: async () => withAudio ? [{ moment: 'welcome', script: WEBSITE_WELCOME }] : [],
+      sendFlowAudio: async () => { audioSends++; return true; },
+    });
+    await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': {} });
+    await s.receive(intro, 'prefilled-new-sales');
+    assert.deepEqual(s.replies, withAudio ? [] : [WEBSITE_WELCOME]);
+    assert.equal(audioSends, withAudio ? 1 : 0);
+    assert.equal((await s.leadRef.get()).data().sampleAgent.sales.basicExamplesSent, undefined);
+    assert.equal(s.jobs.length, 0);
+    assert.deepEqual(s.errors, []);
+  }
+});
+
+test('el saludo de campaña con duda concreta o datos adicionales sí se interpreta', async () => {
+  const intro = 'Hola, tengo un negocio y quiero información sobre la página web de $990 al año.';
+  for (const extra of [' ¿Qué incluye?', ' Mi negocio es una florería.']) {
+    let calls = 0;
+    const s = setup(async () => { throw Error('No debe iniciar muestra'); }, undefined, {
+      extractSales: async ({ text }) => { calls++; assert.ok(text.endsWith(extra)); return { reply: extra.includes('incluye') ? 'Incluye dominio .com y hosting.' : '', ...(extra.includes('florería') ? { activity: 'Florería' } : {}) }; },
+    });
+    await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE });
+    await s.receive(intro + extra, 'prefilled-with-details');
+    assert.equal(calls, 1);
+    if (extra.includes('incluye')) assert.match(s.replies[0], /Incluye dominio/);
+    else assert.equal((await s.leadRef.get()).data().sampleAgent.sales.activity, 'Florería');
+    assert.deepEqual(s.errors, []);
+  }
+});
+
 test('audio de Adrián se transcribe, conserva el objetivo y envía Básico sin pausar por subir productos', async () => {
   const transcript = 'Quisiera tener un catálogo en línea y poder subir productos.';
   let transcriptions = 0;

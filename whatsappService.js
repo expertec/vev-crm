@@ -19,6 +19,7 @@ import { randomUUID } from 'node:crypto';
 import { isWebsiteCampaignTrigger } from './utils/websiteCampaignContext.js';
 import { WEBSITE_SALES_MODE } from './services/websiteSalesConversation.js';
 import { createWhatsAppPresence, attachWhatsAppPresence } from './services/whatsappPresence.js';
+import { createPresenceAudioPreparer } from './services/whatsappAudioPresence.js';
 import { canAutoStartSampleAgent, isWebsiteInquiry } from './services/sampleCampaignAgent.js';
 import { isLeadArchived, restoreArchivedLeadOnInbound } from './services/leadArchive.js';
 import { db } from './firebaseAdmin.js';
@@ -1256,7 +1257,7 @@ export async function connectToWhatsApp() {
     });
     const generation = ++socketGeneration;
     whatsappSock = sock;
-    attachWhatsAppPresence(sock, withWhatsAppPresence);
+    attachWhatsAppPresence(sock, withWhatsAppPresence, { prepareAudio: createPresenceAudioPreparer() });
     let pairingRestartPending = false;
 
     // ── eventos de conexión

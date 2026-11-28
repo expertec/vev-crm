@@ -7,14 +7,33 @@ export function outgoingPresence(content = {}) {
 }
 
 const decorated = Symbol('outgoing-presence');
-export function attachWhatsAppPresence(socket, withPresence) {
+export function outgoingPresenceDelay(content = {}) {
+  const type = outgoingPresence(content);
+  if (type === 'recording') {
+    const seconds = Number(content.seconds);
+    // Metadata is preferred. Byte-based estimation is only a fallback.
+    const bytes = Buffer.isBuffer(content.audio) ? content.audio.length : 0;
+    const estimatedMs = bytes ? bytes * 8 / (/ogg|opus/i.test(content.mimetype || '') ? 32 : 128) : 2000;
+    return Math.round(Math.min(45000, Math.max(1200, Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : estimatedMs)));
+  }
+  if (type !== 'composing') return 0;
+  const text = String(content.text || content.caption || '').replace(/https?:\/\/\S+/g, 'enlace').trim();
+  return Math.min(14000, Math.max(1000, 700 + Array.from(text).length * 35));
+}
+
+export function attachWhatsAppPresence(socket, withPresence, { prepareAudio = async content => content } = {}) {
   if (socket[decorated]) return socket;
   const send = socket.sendMessage.bind(socket);
   socket.sendMessage = (jid, content, options) => {
     const type = outgoingPresence(content);
-    return withPresence(jid, type, () => send(jid, content, options), {
-      minimumMs: type === 'recording' ? 1200 : type ? 650 : 0,
-    });
+    const deliver = async () => {
+      let prepared = content;
+      if (type === 'recording') {
+        try { prepared = await prepareAudio(content); } catch { /* Sending can still succeed without metadata. */ }
+      }
+      return withPresence(jid, type, () => send(jid, prepared, options), { minimumMs: outgoingPresenceDelay(prepared) });
+    };
+    return type === 'recording' ? withPresence(jid, type, deliver) : deliver();
   };
   socket[decorated] = true;
   return socket;
