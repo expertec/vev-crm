@@ -4,10 +4,14 @@ import { canGenerateAiSample } from './aiSampleAccess.js';
 import { publicImageUrl } from './aiSampleGenerator.js';
 import { hasUnreadWebsiteCampaign, isWebsiteCampaignIntro } from '../utils/websiteCampaignContext.js';
 import { mergeSampleImages } from './sampleAgentContext.js';
+import { WEBSITE_SALES_MODE, WEBSITE_WELCOME, buildWebsiteSalesTurn, extractWebsiteSalesTurn } from './websiteSalesConversation.js';
+import { needsWebsiteSalesRouting, resolveLegacyWebsiteMode, recoverWebsiteSales } from './websiteConversationRouting.js';
 
 const millis = (value) => value?.toMillis?.() || (value ? new Date(value).getTime() : 0) || 0;
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const error = (message, status = 409) => Object.assign(new Error(message), { status });
+const internalResumeMessage = /retom(?:amos|emos) (?:tu|la|el)|reanud(?:amos|emos)|reactiv(?:amos|emos)|(?:estaba|hab[ií]amos|hemos).{0,20}pausad|(?:ya revis[eé]|revisando).{0,20}(?:historial|lo que me compartiste)/i;
+const contextualReply = (reply, fallback) => reply?.trim() && !internalResumeMessage.test(reply) ? reply.trim() : fallback;
 export function hasDeliveredSample(lead) {
   if (lead.sampleAgent?.regenerationId && lead.sampleAgent?.regenerationRequestedAt && lead.sampleAgent.status !== 'completed') return false;
   if (lead.sampleAgent?.status === 'completed' || lead.webSales?.sample?.sentAt || lead.siteSentAt) return true;
@@ -36,16 +40,18 @@ export async function readReactivationMessages(leadRef) {
   return snap.docs.map((doc) => ({ ...doc.data(), id: doc.id, ref: doc.ref })).reverse().filter((m) => ['lead', 'business'].includes(m.sender));
 }
 
-export async function buildReactivationPreview({ lead, messages, transcribe, extract = extractConversationBrief }) {
+export async function buildReactivationPreview({ lead, messages, transcribe, extract = extractConversationBrief, extractSales = extractWebsiteSalesTurn, resolveLegacyMode = resolveLegacyWebsiteMode }) {
   if (!messages.some((m) => m.sender === 'lead')) {
     if (!hasUnreadWebsiteCampaign(lead)) throw error('No hay mensajes anteriores del cliente para retomar.', 400);
+    if (lead.sampleAgent?.mode === WEBSITE_SALES_MODE || needsWebsiteSalesRouting(lead)) {
+      const sales = recoverWebsiteSales(lead);
+      return { mode: WEBSITE_SALES_MODE, sales, seedSales: sales, brief: normalizeConversationBrief(lead.sampleAgent?.brief || {}), images: [], history: [], reply: WEBSITE_WELCOME, status: 'collecting', failedAudios: 0, videoCount: 0 };
+    }
     return { brief: normalizeConversationBrief({}), images: [], history: [], reply: '¡Hola! Te ayudo a preparar una muestra de tu página web. ¿Cómo se llama tu negocio y a qué se dedica?', status: 'collecting', failedAudios: 0, videoCount: 0 };
   }
   let images = [...(lead.sampleAgent?.images || [])];
   const inbound = messages.filter((message) => message.sender === 'lead');
   const returningCampaign = inbound.length > 1 && isWebsiteCampaignIntro(inbound.at(-1)?.content);
-  const startedSample = Boolean(lead.sampleAgent?.brief?.companyName || lead.sampleAgent?.confirmationHash
-    || lead.webSales?.sample?.formStartedAt || lead.webSales?.sample?.formCompletedAt || lead.sampleSubmittedAt);
   const history = [];
   let audioCount = 0;
   let failedAudios = 0;
@@ -66,20 +72,51 @@ export async function buildReactivationPreview({ lead, messages, transcribe, ext
   }
   const visualContext = mergeSampleImages(lead.sampleAgent?.brief || {}, lead.sampleAgent?.images || [], images);
   images = visualContext.images;
+  const routedMode = lead.sampleAgent?.mode === WEBSITE_SALES_MODE ? WEBSITE_SALES_MODE
+    : needsWebsiteSalesRouting(lead) ? await resolveLegacyMode({ history, text: '' }) : '';
+  if (routedMode === WEBSITE_SALES_MODE) {
+    const sales = recoverWebsiteSales(lead, history);
+    const decision = await extractSales({ sales, history, text: '', reactivation: true });
+    if (decision.stop) throw error('El historial indica que no debemos reactivar este contacto.');
+    // Reconstructing a chat is not fresh consent to prepare a sample or create a charge.
+    if (decision.nextStep === 'accept_sample') { decision.nextStep = 'none'; decision.reply = '¿Te gustaría que preparemos una muestra gratuita de tu página?'; }
+    const turn = buildWebsiteSalesTurn({ agent: { ...lead.sampleAgent, history, sales }, decision, images, batchKey: 'reactivation' });
+    if (turn.action === 'handoff') throw error('Este contacto requiere tu revisión antes de retomar la automatización.');
+    if (decision.resumeShouldReply === false) {
+      const recoveredSales = { ...sales };
+      for (const field of ['contactName', 'companyName', 'activity', 'objective']) if (decision[field]) recoveredSales[field] = decision[field];
+      return { mode: WEBSITE_SALES_MODE, sales: recoveredSales, seedSales: sales, brief: normalizeConversationBrief({ ...visualContext.brief, ...Object.fromEntries(['companyName', 'activity', 'objective'].map(key => [key, recoveredSales[key] || ''])) }, images),
+        images, history: history.slice(-24), reply: '', sendMode: 'silent', status: 'collecting', failedAudios, videoCount: 0 };
+    }
+    if (turn.payment) {
+      turn.reply = '¿Te gustaría continuar con el pago o revisar alguna duda de la página?';
+      turn.sales.paymentStage = sales.paymentStage || 'method';
+    }
+    if (turn.reply) turn.reply = contextualReply(turn.reply, '¿Qué duda te gustaría revisar de tu página?');
+    return { mode: WEBSITE_SALES_MODE, sales: turn.sales, seedSales: sales, brief: normalizeConversationBrief({ ...visualContext.brief, ...turn.brief }, images), images, history: history.slice(-24),
+      reply: [turn.reply, ...(turn.messages || [])].filter(Boolean).join('\n\n'), status: 'collecting', failedAudios, videoCount: 0,
+      ...(turn.reviewPending ? { reviewPending: turn.reviewPending } : {}) };
+  }
   const decision = await extract({ brief: visualContext.brief, images, history, audioOptions: [], message: { reactivation: true, returningCampaign, briefReviewedByAdvisor: Boolean(lead.sampleAgent?.manualContextUpdatedAt), text: '', mediaType: 'reactivation' } });
   if (decision.action === 'pause') throw error('El historial indica que no debemos reactivar este contacto.');
+  if (decision.action === 'handoff') throw error('Este contacto requiere tu revisión antes de retomar la automatización.');
   const brief = normalizeConversationBrief(decision.brief, images);
   for (let index = 0; index < images.length; index++) if (!brief.images.some((image) => image.index === index)) brief.images.push({ index, role: 'unclassified', description: '' });
   let missing = missingBriefQuestion(brief);
   if (brief.photosChoice === 'pending' && images.length && missing.startsWith('Envíame hasta tres fotos')) missing = `Ya tengo ${images.length} imagen${images.length === 1 ? '' : 'es'} que compartiste. ¿Quieres añadir alguna otra o son todas?`;
-  const intro = returningCampaign && !startedSample
-    ? `¡Hola!${brief.companyName ? ` Ya nos habías contado de ${brief.companyName}.` : ' Gracias por volver a escribirnos.'} Podemos preparar una muestra personalizada de tu página web.`
-    : `Hola, retomamos tu muestra${brief.companyName ? ` de ${brief.companyName}` : ' de tu página web'}.`;
-  const reply = missing ? `${intro} Ya revisé lo que me compartiste. ${missing}` : `${intro}\n\n${briefSummary(brief)}`;
-  return { brief, images, history: history.slice(-24), reply, status: missing ? 'collecting' : 'awaiting_confirmation', failedAudios, videoCount: Math.min(2, messages.filter((m) => m.sender === 'lead' && m.mediaType === 'video').length) };
+  const silent = decision.resumeShouldReply === false;
+  const lastCustomerText = history.filter(item => item.role === 'customer').at(-1)?.text || '';
+  const waitingForMaterial = /^(?:¿Tienes logo|Envíame hasta tres fotos|¿Puedes enviarme las fotos)/.test(missing)
+    && /^(?:ok|okay|vale|perfecto|gracias|muy bien)\b|(?:dame|d[eé]jame).{0,20}(?:oportunidad|tiempo)|cuando pueda/i.test(lastCustomerText);
+  const fallback = waitingForMaterial ? `Claro. Cuando tengas ${missing.startsWith('¿Tienes logo') ? 'el logo' : 'las fotos'}, me lo compartes por aquí.` : missing;
+  const conversationalAnswer = ['respond', 'related', 'clarify'].includes(decision.action) && decision.reply?.trim();
+  const reply = silent ? '' : missing || conversationalAnswer ? contextualReply(decision.reply, fallback) : briefSummary(brief);
+  const priorSummaryStillValid = lead.sampleAgent?.status === 'awaiting_confirmation' && lead.sampleAgent?.confirmationHash === sampleBriefHash(brief);
+  const status = missing || (silent || conversationalAnswer) && !priorSummaryStillValid ? 'collecting' : 'awaiting_confirmation';
+  return { ...(routedMode ? { mode: routedMode } : {}), ...(silent ? { sendMode: 'silent' } : {}), brief, images, history: history.slice(-24), reply, status, failedAudios, videoCount: Math.min(2, messages.filter((m) => m.sender === 'lead' && m.mediaType === 'video').length) };
 }
 
-export function registerSampleReactivationRoutes(app, { db, readUser, transcribe, send, cancelSequences = async () => {}, extract, generate, loadAudioOptions = async () => [], sendFlowAudio, onWelcomeSent = async () => {} }) {
+export function registerSampleReactivationRoutes(app, { db, readUser, transcribe, send, cancelSequences = async () => {}, extract, extractSales, resolveLegacyMode, generate, loadAudioOptions = async () => [], sendFlowAudio, onWelcomeSent = async () => {} }) {
   const route = (path, handler) => app.post(path, async (req, res) => {
     try {
       const user = await readUser(req);
@@ -123,7 +160,7 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
       const transcripts = new Map(inbox.docs.map((doc) => [doc.data().mediaUrl, doc.data().transcription]));
       for (const message of messages) if (message.sender === 'lead' && !message.transcription && transcripts.get(message.mediaUrl)) message.transcription = transcripts.get(message.mediaUrl);
     }
-    const preview = await buildReactivationPreview({ lead, messages, transcribe, extract });
+    const preview = await buildReactivationPreview({ lead, messages, transcribe, extract, extractSales, resolveLegacyMode });
     const draft = ref.collection('sampleAgentReactivations').doc(randomUUID());
     await draft.set({ ...preview, source: reactivationSource(lead, messages), state: 'prepared', createdBy: user.uid, createdAt: new Date(), expiresAt: new Date(Date.now() + 30 * 60_000) });
     return { draftId: draft.id, ...preview, history: undefined };
@@ -146,7 +183,7 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
       if (millis(draft.expiresAt) < Date.now() || draft.source !== source || reactivationSource(current, messages) !== source) throw error('El chat cambió o la vista previa venció. Prepárala de nuevo.');
       tx.update(draftRef, { state: 'sending', attemptedAt: new Date() });
       for (const doc of pending.docs) if (millis(doc.data().receivedAt) <= millis(draft.createdAt)) tx.update(doc.ref, { state: 'done', recoveredBy: draftRef.id });
-      tx.update(ref, { sampleAgent: { ...current.sampleAgent, enabled: true, version: owner, status: draft.status, brief: draft.brief, images: draft.images, history: draft.history, confirmationHash: draft.status === 'awaiting_confirmation' ? sampleBriefHash(draft.brief) : '', deliveryPaused: false, error: '', leaseOwner: owner, leaseUntil: new Date(Date.now() + 5 * 60_000) } });
+      tx.update(ref, { sampleAgent: { ...current.sampleAgent, ...(draft.mode ? { mode: draft.mode } : {}), ...(draft.seedSales ? { sales: draft.seedSales } : {}), enabled: true, version: owner, status: draft.status, brief: draft.brief, images: draft.images, history: draft.history, confirmationHash: draft.status === 'awaiting_confirmation' ? sampleBriefHash(draft.brief) : '', deliveryPaused: false, error: '', leaseOwner: owner, leaseUntil: new Date(Date.now() + 5 * 60_000) } });
       return draft;
     });
     if (!preview) return { success: true, duplicate: true, sampleAgent: lead.sampleAgent };
@@ -159,11 +196,11 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
       if (!agentCanReply(current) || current.sampleAgent?.version !== owner
         || (current.sampleAgent?.inboxRevision || 0) !== (lead.sampleAgent?.inboxRevision || 0)
         || millis(current.lastMessageAt) !== millis(lead.lastMessageAt)) throw error('El contacto cambió durante la preparación del envío. Revisa el chat y prepara otra vista previa.');
-      if (generateWhenReady && preview.status === 'awaiting_confirmation' && !preview.failedAudios) {
+      if (preview.sendMode !== 'silent' && preview.mode !== WEBSITE_SALES_MODE && generateWhenReady && preview.status === 'awaiting_confirmation' && !preview.failedAudios) {
         if (!generate) throw error('No se configuró la generación de muestras.', 503);
         generation = await generate({ leadRef: ref, leadId: ref.id, lead: current, input: sampleInputFromConversation(preview.brief, preview.images, current.telefono || ref.id.replace(/\D/g, '')) });
         await draftRef.update({ generation });
-        reply = 'Ya revisé lo que me compartiste y tengo la información necesaria. Voy a preparar tu muestra y te enviaré el enlace por aquí cuando esté lista.';
+        reply = 'Voy a preparar tu muestra con los datos de tu negocio. Te enviaré el enlace por aquí cuando esté lista.';
       }
       if (preview.sendMode === 'welcome') {
         welcomeAudio = Boolean(await sendFlowAudio?.({ leadId: ref.id, moment: 'welcome', isCurrent: async () => {
@@ -174,14 +211,14 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
       } else if (generation?.ready) {
         await send(ref.id, '¡Tu muestra ya está lista! Te comparto el enlace en el siguiente mensaje. 👇');
         await send(ref.id, generation.sampleUrl);
-      } else await send(ref.id, reply);
+      } else if (preview.sendMode !== 'silent' && reply) await send(ref.id, reply);
       await db.runTransaction(async (tx) => {
         const current = (await tx.get(ref)).data() || {};
         tx.update(draftRef, { state: 'sent', sentAt: new Date() });
-        if (current.sampleAgent?.version === owner) tx.update(ref, { 'sampleAgent.history': [...preview.history, { role: 'assistant', text: reply }].slice(-24), ...(generation ? { 'sampleAgent.status': generation.ready ? 'completed' : 'generating', 'sampleAgent.enabled': !generation.ready, 'sampleAgent.confirmationHash': '', 'sampleAgent.negocioId': generation.negocioId } : {}), ...(welcomeAudio ? { 'sampleAgent.audioMomentsSent': [...new Set([...(current.sampleAgent.audioMomentsSent || []), 'welcome'])] } : {}), 'sampleAgent.updatedAt': new Date(), 'sampleAgent.leaseOwner': '', 'sampleAgent.leaseUntil': new Date(0), 'sampleAgent.reactivationId': draftRef.id });
+        if (current.sampleAgent?.version === owner) tx.update(ref, { ...(preview.sales ? { 'sampleAgent.sales': preview.sales, ...(preview.sales.contactName ? { nombre: preview.sales.contactName } : {}) } : {}), ...(preview.reviewPending ? { 'sampleAgent.review': { status: 'pending', reason: preview.reviewPending, customerMessage: preview.history.filter(item => item.role === 'customer').at(-1)?.text || '', createdAt: new Date() } } : {}), 'sampleAgent.history': [...preview.history, ...(reply ? [{ role: 'assistant', text: reply }] : [])].slice(-24), ...(generation ? { 'sampleAgent.status': generation.ready ? 'completed' : 'generating', 'sampleAgent.enabled': !generation.ready, 'sampleAgent.confirmationHash': '', 'sampleAgent.negocioId': generation.negocioId } : {}), ...(welcomeAudio ? { 'sampleAgent.audioMomentsSent': [...new Set([...(current.sampleAgent.audioMomentsSent || []), 'welcome'])] } : {}), 'sampleAgent.updatedAt': new Date(), 'sampleAgent.leaseOwner': '', 'sampleAgent.leaseUntil': new Date(0), 'sampleAgent.reactivationId': draftRef.id });
       });
       if (welcomeAudio) await onWelcomeSent({ leadRef: ref, version: owner, revision: lead.sampleAgent?.inboxRevision || 0, textAlreadySent: false }).catch(e => console.warn('[welcome-recovery]', e.message));
-      return { success: true, welcomeAudio, generated: Boolean(generation), sampleAgent: (await ref.get()).data()?.sampleAgent };
+      return { success: true, silent: preview.sendMode === 'silent', welcomeAudio, generated: Boolean(generation), sampleAgent: (await ref.get()).data()?.sampleAgent };
     } catch (err) {
       await db.runTransaction(async (tx) => {
         const current = (await tx.get(ref)).data() || {};

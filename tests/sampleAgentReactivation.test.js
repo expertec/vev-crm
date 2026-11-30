@@ -2,9 +2,71 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assertReactivationAllowed, buildReactivationPreview, registerSampleReactivationRoutes, hasDeliveredSample } from '../services/sampleAgentReactivation.js';
 import { normalizeConversationBrief, sampleBriefHash } from '../services/sampleConversationAgent.js';
+import { WEBSITE_SALES_MODE } from '../services/websiteSalesConversation.js';
 
 const user = { uid: 'admin', role: 'admin' };
 const complete = () => normalizeConversationBrief({ companyName: 'Taller Norte', activity: 'Mecánica', objective: 'Más clientes', offerings: ['Afinación'], customers: 'Automovilistas', differentiators: 'No definidos', serviceArea: 'Mante', logoChoice: 'none', colorPreference: 'Verde', photosChoice: 'none' });
+
+test('el ok de César continúa el pedido de logo sin anunciar que el agente se reactivó', async () => {
+  const brief = normalizeConversationBrief({ ...complete(), companyName: 'Comercializadora Prokleen', logoChoice: 'pending' });
+  const messages = [{ sender: 'business', content: '¿Tienes logo de Prokleen? Puedes enviarlo junto con fotos de los productos.' }, { sender: 'lead', content: 'Ok' }];
+  const expected = 'Perfecto, César. Cuando tengas el logo, me lo compartes por aquí.';
+  const preview = await buildReactivationPreview({ lead: { sampleAgent: { mode: 'sample_brief', brief } }, messages,
+    extract: async () => ({ brief, action: 'ask', reply: expected, resumeShouldReply: true }),
+  });
+  assert.equal(preview.reply, expected);
+  assert.doesNotMatch(preview.reply, /retomamos|reactiv|pausad|Ya revisé|¿Tienes logo/);
+  const fallback = await buildReactivationPreview({ lead: { sampleAgent: { mode: 'sample_brief', brief } }, messages,
+    extract: async () => ({ brief, action: 'ask', reply: 'Hola, retomamos tu muestra. Ya revisé lo que me compartiste.' }),
+  });
+  assert.match(fallback.reply, /Cuando tengas el logo/);
+  assert.doesNotMatch(fallback.reply, /retomamos|Ya revisé|¿/);
+});
+
+test('si César ya recibió una respuesta y está preparando fotos, activar solo habilita el asistente', async () => {
+  const brief = normalizeConversationBrief({ ...complete(), photosChoice: 'pending' });
+  const h = harness({ extract: async () => ({ brief, action: 'ask', reply: '', resumeShouldReply: false }), generate: async () => assert.fail('No debe generar al activar en silencio') });
+  Object.assign(h.rows.get('leads/lead').sampleAgent, { mode: 'sample_brief', brief, history: [] });
+  h.rows.set('leads/lead/messages/2', { sender: 'lead', content: 'Dame oportunidad por favor', timestamp: new Date(Date.now() + 1000) });
+  h.rows.set('leads/lead/messages/3', { sender: 'business', content: 'Claro, sin prisa. Cuando tengas oportunidad, me compartes las fotos.', timestamp: new Date(Date.now() + 2000) });
+  const result = await h.service.activate('lead', user);
+  assert.equal(result.silent, true);
+  assert.equal(result.generated, false);
+  assert.equal(h.sends.length, 0);
+  assert.equal(result.sampleAgent.enabled, true);
+  assert.match(result.sampleAgent.history.at(-1).text, /Claro, sin prisa/);
+  assert.ok(result.sampleAgent.history.every(item => item.text));
+});
+
+test('activación silenciosa en ventas no marca ejemplos ni muestra como enviados', async () => {
+  const h = harness({ extractSales: async () => ({ contactName: 'César', resumeShouldReply: false, reply: '' }), generate: async () => assert.fail('No debe generar') });
+  Object.assign(h.rows.get('leads/lead').sampleAgent, { mode: WEBSITE_SALES_MODE, brief: complete(), sales: { contactName: 'César' } });
+  const result = await h.service.activate('lead', user);
+  assert.equal(result.silent, true);
+  assert.equal(h.sends.length, 0);
+  assert.equal(result.sampleAgent.sales.basicExamplesSent, undefined);
+  assert.equal(result.sampleAgent.sales.sampleOfferSent, undefined);
+});
+
+test('una duda comercial pendiente se responde sin sustituirla por el cuestionario o resumen', async () => {
+  const brief = complete();
+  const h = harness({ extract: async () => ({ brief, action: 'respond', reply: 'La renovación anual es de $590 MXN.', resumeShouldReply: true }), generate: async () => assert.fail('No debe generar en lugar de responder una duda') });
+  Object.assign(h.rows.get('leads/lead').sampleAgent, { mode: 'sample_brief', brief });
+  const result = await h.service.activate('lead', user);
+  assert.equal(h.sends[0][1], 'La renovación anual es de $590 MXN.');
+  assert.equal(result.sampleAgent.status, 'collecting');
+  assert.equal(result.sampleAgent.confirmationHash, '');
+});
+
+test('silencio con brief completo no inventa un resumen enviado ni permiso para generar', async () => {
+  const h = harness({ extract: async () => ({ brief: complete(), action: 'confirm', reply: '', resumeShouldReply: false }), generate: async () => assert.fail('No debe generar sin confirmación') });
+  Object.assign(h.rows.get('leads/lead').sampleAgent, { mode: 'sample_brief', brief: complete() });
+  const result = await h.service.activate('lead', user);
+  assert.equal(result.silent, true);
+  assert.equal(result.sampleAgent.status, 'collecting');
+  assert.equal(result.sampleAgent.confirmationHash, '');
+  assert.equal(h.sends.length, 0);
+});
 
 function harness(options = {}) {
   const rows = new Map(); const handlers = new Map(); const sends = []; const cancellations = [];
@@ -43,10 +105,43 @@ function harness(options = {}) {
   return { rows, db, sends, cancellations, call, service };
 }
 
+test('reactivar una campaña antigua desde el panel continúa ventas con ejemplos sin generar muestra', async () => {
+  let generations = 0;
+  const h = harness({
+    resolveLegacyMode: async () => WEBSITE_SALES_MODE,
+    extractSales: async ({ sales, reactivation }) => { assert.equal(reactivation, true); assert.equal(sales.companyName, 'Prokleen'); return { contactName: 'César', reply: '' }; },
+    extract: async () => assert.fail('No debe volver al cuestionario antiguo'),
+    generate: async () => { generations++; return { negocioId: 'unexpected' }; },
+  });
+  h.rows.get('leads/lead').sampleAgent = { enabled: false, version: 'old', source: 'campaign_context', status: 'paused', brief: complete(), images: [] };
+  h.rows.get('leads/lead').sampleAgent.brief.companyName = 'Prokleen';
+  const result = await h.service.activate('lead', user);
+  assert.equal(result.generated, false);
+  assert.equal(generations, 0);
+  assert.equal((h.sends[0][1].match(/https:\/\//g) || []).length, 8);
+  assert.doesNotMatch(h.sends[0][1], /retomamos tu muestra|¿Tienes logo|preparar tu muestra/);
+  assert.equal(h.rows.get('leads/lead').sampleAgent.mode, WEBSITE_SALES_MODE);
+  assert.equal(h.rows.get('leads/lead').sampleAgent.sales.basicExamplesSent, true);
+});
+
+test('reactivar el modo ventas conserva ese modo incluso con brief completo y no consulta consentimiento otra vez', async () => {
+  const h = harness({
+    resolveLegacyMode: async () => assert.fail('El modo de ventas ya está definido'),
+    extractSales: async () => ({ contactName: 'Ana', nextStep: 'none', reply: '¿Te gustaría continuar con el plan que elegiste?' }),
+    extract: async () => assert.fail('No debe preparar muestra sin aceptación'),
+    generate: async () => assert.fail('No debe generar'),
+  });
+  Object.assign(h.rows.get('leads/lead').sampleAgent, { mode: WEBSITE_SALES_MODE, brief: complete(), sales: { contactName: 'Ana', basicExamplesSent: true, premiumExamplesSent: true } });
+  const result = await h.service.activate('lead', user);
+  assert.equal(result.generated, false);
+  assert.equal(h.rows.get('leads/lead').sampleAgent.mode, WEBSITE_SALES_MODE);
+  assert.match(h.sends[0][1], /continuar con el plan/);
+});
+
 test('recupera fotos, texto y audios; distingue cliente de negocio y solo pregunta lo pendiente', async () => {
   let transcriptions = 0; let persisted = '';
   const preview = await buildReactivationPreview({
-    lead: {},
+    lead: { sampleAgent: { mode: 'sample_brief' } },
     messages: [
       { sender: 'business', content: '¿Te gustaría ofrecer urgencias 24/7?' },
       { sender: 'lead', content: 'No, solo afinación' },
@@ -78,13 +173,18 @@ test('un contacto que vuelve por campaña conserva sus datos sin afirmar que dej
     assert.equal(message.returningCampaign, true);
     return { brief: { ...complete(), companyName: 'Decorstyle', activity: 'Persianas, cortinas y decoración', serviceArea: 'Puebla' }, action: 'confirm' };
   };
-  const first = await buildReactivationPreview({ lead: {}, messages, extract });
-  assert.match(first.reply, /Ya nos habías contado de Decorstyle/);
-  assert.doesNotMatch(first.reply, /retomamos|790/);
+  const first = await buildReactivationPreview({ lead: {}, messages, extract,
+    resolveLegacyMode: async () => WEBSITE_SALES_MODE,
+    extractSales: async () => ({ companyName: 'Decorstyle', activity: 'Persianas, cortinas y decoración', reply: '' }),
+  });
+  assert.match(first.reply, /Con quién tengo el gusto/);
+  assert.doesNotMatch(first.reply, /retomamos|790|preparar una muestra/);
   assert.equal(first.brief.companyName, 'Decorstyle');
-  assert.equal(first.status, 'awaiting_confirmation');
+  assert.equal(first.status, 'collecting');
+  assert.equal(first.mode, WEBSITE_SALES_MODE);
   const pending = await buildReactivationPreview({ lead: { sampleAgent: { brief: complete() } }, messages, extract });
-  assert.match(pending.reply, /retomamos tu muestra/);
+  assert.match(pending.reply, /¿Confirmas que prepare tu muestra/);
+  assert.doesNotMatch(pending.reply, /retomamos|Ya revisé|pausad/);
 });
 
 test('al retomar recupera un logo reciente aunque ya hubiera doce fotos almacenadas', async () => {
@@ -97,7 +197,7 @@ test('al retomar recupera un logo reciente aunque ya hubiera doce fotos almacena
 });
 
 test('no repite la solicitud de fotos recibidas y admite transcripciones existentes', async () => {
-  const result = await buildReactivationPreview({ lead: {}, messages: [{ sender: 'lead', mediaType: 'audio', transcription: 'Sí, son mías' }, { sender: 'lead', mediaType: 'image', mediaUrl: 'https://storage.googleapis.com/test/a.jpg' }], transcribe: async () => assert.fail('No debe retranscribir'), extract: async () => ({ brief: { ...complete(), photosChoice: 'pending', images: [{ index: 0, role: 'work', description: 'Producto' }] }, action: 'ask' }) });
+  const result = await buildReactivationPreview({ lead: { sampleAgent: { mode: 'sample_brief' } }, messages: [{ sender: 'lead', mediaType: 'audio', transcription: 'Sí, son mías' }, { sender: 'lead', mediaType: 'image', mediaUrl: 'https://storage.googleapis.com/test/a.jpg' }], transcribe: async () => assert.fail('No debe retranscribir'), extract: async () => ({ brief: { ...complete(), photosChoice: 'pending', images: [{ index: 0, role: 'work', description: 'Producto' }] }, action: 'ask' }) });
   assert.match(result.reply, /Ya tengo 1 imagen/); assert.doesNotMatch(result.reply, /Envíame/);
 });
 
@@ -221,7 +321,7 @@ test('activar continúa inmediatamente y genera cuando el historial está comple
   assert.equal(result.generated, true);
   assert.equal(result.sampleAgent.status, 'generating');
   assert.equal(h.sends.length, 1);
-  assert.match(h.sends[0][1], /tengo la información necesaria/);
+  assert.match(h.sends[0][1], /Voy a preparar tu muestra con los datos/);
   assert.doesNotMatch(h.sends[0][1], /¿Confirmas/);
 });
 
@@ -270,7 +370,7 @@ test('un contacto de campaña sin primer mensaje descifrado puede activarse sin 
   assert.equal(preview.brief.companyName, '');
   assert.equal(preview.history.length, 0);
   assert.equal(preview.status, 'collecting');
-  assert.match(preview.reply, /Cómo se llama tu negocio/);
+  assert.match(preview.reply, /Con quién tengo el gusto/);
   await assert.rejects(buildReactivationPreview({ lead: {}, messages: [] }), /No hay mensajes/);
 });
 

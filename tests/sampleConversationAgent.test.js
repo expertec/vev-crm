@@ -6,6 +6,72 @@ import { isWebsiteCampaignIntro } from '../utils/websiteCampaignContext.js';
 import { WEBSITE_SALES_MODE, WEBSITE_WELCOME, extractWebsiteSalesTurn } from '../services/websiteSalesConversation.js';
 import { createSampleFlowAudioSender, loadSampleFlowAudioOptions } from '../services/sampleAgentAudioLibrary.js';
 
+test('César retoma una campaña antigua: primero ejemplos, luego invitación y solo después el brief aceptado', async () => {
+  let routes = 0, calls = 0;
+  const brief = normalizeConversationBrief({ companyName: 'Comercializadora Prokleen', activity: 'Productos de limpieza industriales e institucionales', objective: 'Captar clientes', offerings: ['Papel higiénico', 'Accesorios'], customers: 'Industria e instituciones', serviceArea: 'Monterrey y área metropolitana', differentiators: 'No tiene un diferenciador en particular' });
+  const s = setup(async () => { throw Error('No debe ir al cuestionario antiguo antes de aceptar muestra'); }, undefined, {
+    resolveLegacyMode: async ({ history }) => { routes++; assert.match(history[0].text, /voy a ayudarte con tu muestra/); return WEBSITE_SALES_MODE; },
+    extractSales: async input => {
+      calls++;
+      assert.equal(input.sales.companyName, brief.companyName);
+      assert.equal(input.sales.activity, brief.activity);
+      assert.equal(input.sales.objective, brief.objective);
+      if (calls === 1) { assert.equal(input.recoveringLegacy, true); return { contactName: 'César', sampleOpportunity: 'visualize_business', nextStep: 'offer_sample' }; }
+      if (calls === 2) return { contactName: 'César', sampleOpportunity: 'design_doubt', nextStep: 'offer_sample' };
+      return { contactName: 'César', nextStep: 'accept_sample' };
+    },
+  });
+  await s.leadRef.update({ 'sampleAgent.source': 'campaign_context', 'sampleAgent.brief': brief, 'sampleAgent.history': [
+    { role: 'assistant', text: 'Hola, voy a ayudarte con tu muestra. Cuéntame de tu negocio.' },
+    { role: 'customer', text: 'Soy César Canales, Comercializadora Prokleen, productos de limpieza.' },
+  ] });
+  await s.receive('No tengo un diferenciador en particular', 'cesar-legacy');
+  let lead = (await s.leadRef.get()).data();
+  assert.equal(lead.sampleAgent.mode, WEBSITE_SALES_MODE);
+  assert.equal(lead.sampleAgent.brief.serviceArea, brief.serviceArea);
+  assert.deepEqual(lead.sampleAgent.brief.offerings, brief.offerings);
+  assert.equal(lead.sampleAgent.sales.sampleOfferSent, undefined);
+  assert.equal((s.replies[0].match(/https:\/\//g) || []).length, 8);
+  assert.doesNotMatch(s.replies[0], /muestra gratuita|¿Tienes logo|fotos/);
+  await s.receive('Quiero ver cómo se vería mi propio negocio', 'cesar-design');
+  assert.match(s.replies[1], /muestra gratuita/);
+  assert.equal((await s.leadRef.get()).data().sampleAgent.mode, WEBSITE_SALES_MODE);
+  await s.receive('Sí, quiero la muestra', 'cesar-accept');
+  lead = (await s.leadRef.get()).data();
+  assert.equal(lead.sampleAgent.mode, 'sample_brief');
+  assert.equal(lead.sampleAgent.sales.sampleAccepted, true);
+  assert.match(s.replies[2], /¿Tienes logo/);
+  assert.equal(routes, 1);
+  assert.equal(s.jobs.length, 0);
+  assert.deepEqual(s.errors, []);
+});
+
+test('muestra antigua aceptada explícitamente continúa su brief y no vuelve a ventas', async () => {
+  const s = setup(async ({ brief }) => ({ brief: normalizeConversationBrief(brief), action: 'ask', reply: '¿Tienes logo de tu negocio?' }), undefined, {
+    resolveLegacyMode: async () => 'sample_brief',
+    extractSales: async () => assert.fail('No debe reiniciar la venta de una muestra aceptada'),
+  });
+  await s.leadRef.update({ 'sampleAgent.source': 'campaign_context', 'sampleAgent.history': [{ role: 'customer', text: 'Sí, quiero que prepares la muestra de mi negocio.' }] });
+  await s.receive('Te comparto los datos', 'legacy-explicit-sample');
+  assert.equal((await s.leadRef.get()).data().sampleAgent.mode, 'sample_brief');
+  assert.equal(s.replies.length, 1);
+  assert.doesNotMatch(s.replies[0], /https:\/\//);
+  assert.equal(s.jobs.length, 0);
+  assert.deepEqual(s.errors, []);
+});
+
+test('si no se puede comprobar el consentimiento antiguo no cae al cuestionario ni genera', async () => {
+  const s = setup(async () => assert.fail('No debe asumir consentimiento'), undefined, {
+    resolveLegacyMode: async () => { throw Error('No se pudo comprobar el consentimiento'); },
+  });
+  await s.leadRef.update({ 'sampleAgent.source': 'campaign_context' });
+  await s.receive('Mi negocio es una comercializadora', 'legacy-routing-failed');
+  assert.equal(s.replies.length, 0);
+  assert.equal(s.jobs.length, 0);
+  assert.equal((await s.leadRef.get()).data().sampleAgent.mode, undefined);
+  assert.match((await s.leadRef.get()).data().sampleAgent.error, /comprobar el consentimiento/);
+});
+
 test('Marcos recibe muestra por duda de diseño y publicidad sin pausar ni perder la revisión al aceptarla', async () => {
   const text = 'Los ejemplos se parecen a plantillas; quiero ver mi propia página y que me acompañen con la publicidad.';
   const decisions = [
