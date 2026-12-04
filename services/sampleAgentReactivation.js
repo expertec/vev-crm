@@ -32,7 +32,7 @@ export function assertReactivationAllowed(user, lead) {
 }
 
 export function reactivationSource(lead, messages) {
-  return hash({ version: lead.sampleAgent?.version || '', revision: lead.sampleAgent?.inboxRevision || 0, lastMessageAt: millis(lead.lastMessageAt), brief: lead.sampleAgent?.brief || {}, messages: messages.map((m) => [m.id, m.sender, m.content || '', m.mediaType || '', m.mediaUrl || '']) });
+  return hash({ version: lead.sampleAgent?.version || '', revision: lead.sampleAgent?.inboxRevision || 0, lastMessageAt: millis(lead.lastMessageAt), brief: lead.sampleAgent?.brief || {}, messages: messages.map((m) => [m.id, m.sender, m.content || '', m.mediaType || '', m.mediaUrl || '', m.transcription?.text || m.transcription || '', m.origin || '', millis(m.timestamp)]) });
 }
 
 export async function readReactivationMessages(leadRef) {
@@ -54,33 +54,48 @@ export async function buildReactivationPreview({ lead, messages, transcribe, ext
   const returningCampaign = inbound.length > 1 && isWebsiteCampaignIntro(inbound.at(-1)?.content);
   const history = [];
   let audioCount = 0;
+  const recentBusinessAudios = new Set(messages.filter(m => m.sender === 'business' && ['audio', 'audio_ptt', 'ptt'].includes(m.mediaType)).slice(-8));
   let failedAudios = 0;
   for (const message of messages) {
     let text = String(message.content || '').slice(0, 2000);
     if (message.sender === 'lead' && message.mediaType === 'image' && publicImageUrl(message.mediaUrl) && !images.some((image) => image.url === message.mediaUrl || image.sourceUrl === message.mediaUrl)) images.push({ url: message.mediaUrl, caption: text.slice(0, 300) });
-    if (message.sender === 'lead' && ['audio', 'audio_ptt', 'ptt'].includes(message.mediaType)) {
+    if (['audio', 'audio_ptt', 'ptt'].includes(message.mediaType)) {
       text = message.transcription?.text || message.transcription || '';
-      if (!text && transcribe && audioCount++ < 8) {
+      if (!text && transcribe && (message.sender === 'business' ? recentBusinessAudios.has(message) : audioCount++ < 8)) {
         try {
           text = await transcribe({ mediaUrl: message.mediaUrl });
-          if (text && message.ref) await message.ref.update({ transcription: text });
+          if (text) {
+            message.transcription = text;
+            if (message.ref) await message.ref.update({ transcription: text });
+          }
         } catch { failedAudios++; }
       } else if (!text) failedAudios++;
       if (!text) text = '[Audio sin transcribir: no inferir su contenido]';
     }
-    if (text || message.mediaType) history.push({ role: message.sender === 'lead' ? 'customer' : 'assistant', text: String(text).slice(0, 2000), mediaType: message.mediaType || 'text' });
+    if (text || message.mediaType) history.push({ id: message.id || '', origin: message.origin || 'unknown', timestamp: millis(message.timestamp), role: message.sender === 'lead' ? 'customer' : 'assistant', text: String(text).slice(0, 2000), mediaType: message.mediaType || 'text' });
   }
   const visualContext = mergeSampleImages(lead.sampleAgent?.brief || {}, lead.sampleAgent?.images || [], images);
   images = visualContext.images;
+  const conversationContext = history.map(item => ({ ...item, role: item.role === 'customer' ? 'customer' : 'business', outsideAgent: item.origin === 'advisor' }));
   const routedMode = lead.sampleAgent?.mode === WEBSITE_SALES_MODE ? WEBSITE_SALES_MODE
-    : needsWebsiteSalesRouting(lead) ? await resolveLegacyMode({ history, text: '' }) : '';
+    : needsWebsiteSalesRouting(lead) ? await resolveLegacyMode({ history, conversationContext, text: '', reactivation: true }) : '';
   if (routedMode === WEBSITE_SALES_MODE) {
     const sales = recoverWebsiteSales(lead, history);
-    const decision = await extractSales({ sales, history, text: '', reactivation: true });
+    const decision = await extractSales({ sales, history, conversationContext, text: '', reactivation: true });
     if (decision.stop) throw error('El historial indica que no debemos reactivar este contacto.');
-    // Reconstructing a chat is not fresh consent to prepare a sample or create a charge.
+    if (decision.nextStep === 'accept_sample' && !decision.needsHuman && !returningCampaign
+      && await resolveLegacyMode({ history, conversationContext, text: '', reactivation: true }) === 'sample_brief') {
+      const acceptedSales = { ...sales, sampleOfferSent: true, sampleAccepted: true };
+      for (const field of ['contactName', 'companyName', 'activity', 'objective']) if (decision[field]) acceptedSales[field] = decision[field];
+      const brief = { ...visualContext.brief };
+      for (const field of ['companyName', 'activity', 'objective']) if (acceptedSales[field]) brief[field] = acceptedSales[field];
+      return buildBriefReactivationPreview({ lead, messages, extract, history, conversationContext, images,
+        visualContext: { ...visualContext, brief }, routedMode: 'sample_brief', returningCampaign, failedAudios,
+        acceptedSales, requireBriefConfirmation: true });
+    }
+    // An unrelated or obsolete historical yes must not authorize a new sample or charge.
     if (decision.nextStep === 'accept_sample') { decision.nextStep = 'none'; decision.reply = '¿Te gustaría que preparemos una muestra gratuita de tu página?'; }
-    const turn = buildWebsiteSalesTurn({ agent: { ...lead.sampleAgent, history, sales }, decision, images, batchKey: 'reactivation' });
+    const turn = buildWebsiteSalesTurn({ agent: { ...lead.sampleAgent, history, sales }, decision, images, conversationContext, batchKey: 'reactivation' });
     if (turn.action === 'handoff') throw error('Este contacto requiere tu revisión antes de retomar la automatización.');
     if (decision.resumeShouldReply === false) {
       const recoveredSales = { ...sales };
@@ -97,7 +112,11 @@ export async function buildReactivationPreview({ lead, messages, transcribe, ext
       reply: [turn.reply, ...(turn.messages || [])].filter(Boolean).join('\n\n'), status: 'collecting', failedAudios, videoCount: 0,
       ...(turn.reviewPending ? { reviewPending: turn.reviewPending } : {}) };
   }
-  const decision = await extract({ brief: visualContext.brief, images, history, audioOptions: [], message: { reactivation: true, returningCampaign, briefReviewedByAdvisor: Boolean(lead.sampleAgent?.manualContextUpdatedAt), text: '', mediaType: 'reactivation' } });
+  return buildBriefReactivationPreview({ lead, messages, extract, history, conversationContext, images, visualContext, routedMode, returningCampaign, failedAudios });
+}
+
+async function buildBriefReactivationPreview({ lead, messages, extract, history, conversationContext, images, visualContext, routedMode, returningCampaign, failedAudios, acceptedSales, requireBriefConfirmation = false }) {
+  const decision = await extract({ brief: visualContext.brief, images, history, conversationContext, audioOptions: [], message: { reactivation: true, returningCampaign, ...(acceptedSales ? { advisorSampleAccepted: true } : {}), briefReviewedByAdvisor: Boolean(lead.sampleAgent?.manualContextUpdatedAt), text: '', mediaType: 'reactivation' } });
   if (decision.action === 'pause') throw error('El historial indica que no debemos reactivar este contacto.');
   if (decision.action === 'handoff') throw error('Este contacto requiere tu revisión antes de retomar la automatización.');
   const brief = normalizeConversationBrief(decision.brief, images);
@@ -113,7 +132,7 @@ export async function buildReactivationPreview({ lead, messages, transcribe, ext
   const reply = silent ? '' : missing || conversationalAnswer ? contextualReply(decision.reply, fallback) : briefSummary(brief);
   const priorSummaryStillValid = lead.sampleAgent?.status === 'awaiting_confirmation' && lead.sampleAgent?.confirmationHash === sampleBriefHash(brief);
   const status = missing || (silent || conversationalAnswer) && !priorSummaryStillValid ? 'collecting' : 'awaiting_confirmation';
-  return { ...(routedMode ? { mode: routedMode } : {}), ...(silent ? { sendMode: 'silent' } : {}), brief, images, history: history.slice(-24), reply, status, failedAudios, videoCount: Math.min(2, messages.filter((m) => m.sender === 'lead' && m.mediaType === 'video').length) };
+  return { ...(routedMode ? { mode: routedMode } : {}), ...(acceptedSales ? { sales: acceptedSales, seedSales: acceptedSales } : {}), ...(requireBriefConfirmation ? { requireBriefConfirmation: true } : {}), ...(silent ? { sendMode: 'silent' } : {}), brief, images, history: history.slice(-24), reply, status, failedAudios, videoCount: Math.min(2, messages.filter((m) => m.sender === 'lead' && m.mediaType === 'video').length) };
 }
 
 export function registerSampleReactivationRoutes(app, { db, readUser, transcribe, send, cancelSequences = async () => {}, extract, extractSales, resolveLegacyMode, generate, loadAudioOptions = async () => [], sendFlowAudio, onWelcomeSent = async () => {} }) {
@@ -196,7 +215,7 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
       if (!agentCanReply(current) || current.sampleAgent?.version !== owner
         || (current.sampleAgent?.inboxRevision || 0) !== (lead.sampleAgent?.inboxRevision || 0)
         || millis(current.lastMessageAt) !== millis(lead.lastMessageAt)) throw error('El contacto cambió durante la preparación del envío. Revisa el chat y prepara otra vista previa.');
-      if (preview.sendMode !== 'silent' && preview.mode !== WEBSITE_SALES_MODE && generateWhenReady && preview.status === 'awaiting_confirmation' && !preview.failedAudios) {
+      if (preview.sendMode !== 'silent' && preview.mode !== WEBSITE_SALES_MODE && generateWhenReady && !preview.requireBriefConfirmation && preview.status === 'awaiting_confirmation' && !preview.failedAudios) {
         if (!generate) throw error('No se configuró la generación de muestras.', 503);
         generation = await generate({ leadRef: ref, leadId: ref.id, lead: current, input: sampleInputFromConversation(preview.brief, preview.images, current.telefono || ref.id.replace(/\D/g, '')) });
         await draftRef.update({ generation });

@@ -16,6 +16,7 @@ import path from 'path';
 import axios from 'axios';
 import admin from 'firebase-admin';
 import { randomUUID } from 'node:crypto';
+import { createConversationMessagePersister } from './services/hybridConversation.js';
 import { isWebsiteCampaignTrigger } from './utils/websiteCampaignContext.js';
 import { WEBSITE_SALES_MODE } from './services/websiteSalesConversation.js';
 import { createWhatsAppPresence, attachWhatsAppPresence } from './services/whatsappPresence.js';
@@ -320,21 +321,7 @@ async function mirrorProfilePhotoToStorage({
   return url;
 }
 
-async function persistLeadMessage(leadRef, msgData, waMessageId = null) {
-  const payload = {
-    ...msgData,
-    ...(waMessageId ? { waMessageId: String(waMessageId) } : {}),
-  };
-
-  const docId = messageDocIdFromWaId(waMessageId);
-  if (docId) {
-    await leadRef.collection('messages').doc(docId).set(payload, { merge: true });
-    return docId;
-  }
-
-  const snap = await leadRef.collection('messages').add(payload);
-  return snap.id;
-}
+const persistLeadMessage = createConversationMessagePersister({ db, messageDocIdFromWaId });
 
 function buildMessagePreview(msgData = {}) {
   const content = String(msgData?.content || '').trim();
@@ -1926,6 +1913,7 @@ export async function connectToWhatsApp() {
             const msgData = {
               ...parsedMsgData,
               sender,
+              origin: 'advisor',
               timestamp: tsNow,
             };
 

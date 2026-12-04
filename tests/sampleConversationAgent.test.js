@@ -1465,3 +1465,93 @@ test('bienvenida notifica al recuperador una sola vez y cada entrada ofrece canc
  assert.equal(inbound.length,1); assert.equal(inbound[0].hasTransaction,true);
  await s.agent.resume(); assert.equal(welcomes.length,1);
 });
+
+test('Juan: intervención manual durante la extracción invalida la respuesta de 24 horas y su caché', async () => {
+  const { advisorRevisionPatch } = await import('../services/hybridConversation.js');
+  let calls = 0;
+  let context = [];
+  const s = setup(undefined, undefined, {
+    loadConversationContext: async () => context,
+    extractSales: async ({ conversationContext }) => {
+      calls++;
+      if (calls === 1) {
+        context = [{ role: 'business', origin: 'advisor', outsideAgent: true, text: 'Máximo 2 días' }];
+        await s.leadRef.update(advisorRevisionPatch((await s.leadRef.get()).data()));
+        return { reply: 'La entrega es en 24 horas.' };
+      }
+      assert.equal(conversationContext.at(-1).text, 'Máximo 2 días');
+      return { resumeShouldReply: false, reply: '' };
+    },
+  });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': { contactName: 'Juan', activity: 'Universidad', objective: 'Presencia', basicExamplesSent: true } });
+  await s.receive('¿En cuánto tiempo la tienes?', 'juan-timing');
+  assert.equal(s.replies.length, 0);
+  await s.agent.resume();
+  assert.equal(calls, 2);
+  assert.equal(s.replies.length, 0);
+  assert.equal((await s.leadRef.get()).data().sampleAgent.enabled, true);
+  assert.deepEqual(s.errors, []);
+});
+
+test('silencio híbrido no envía ejemplos, audios ni pagos y una pregunta nueva continúa', async () => {
+  let calls = 0;
+  const s = setup(undefined, undefined, {
+    extractSales: async () => ++calls === 1
+      ? { resumeShouldReply: false, reply: '', nextStep: 'pay', paymentMethod: 'spei' }
+      : { resumeShouldReply: true, reply: 'Sí, se adapta a computadora y móvil.' },
+    sendFlowAudio: async () => assert.fail('No debe enviar audio'),
+    preparePayment: async () => assert.fail('No debe preparar pago'),
+    loadAudioOptions: async () => [{ moment: 'welcome', script: 'Hola' }],
+  });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': { contactName: 'Juan', activity: 'Universidad', objective: 'Presencia', basicExamplesSent: true } });
+  await s.receive('Es pago anual?', 'already-answered');
+  assert.equal(s.replies.length, 0);
+  assert.equal((await s.leadRef.get()).data().sampleAgent.sales.paymentStage, undefined);
+  await s.receive('¿Se adapta a PC y móvil?', 'new-question');
+  assert.deepEqual(s.replies, ['Sí, se adapta a computadora y móvil.']);
+  assert.equal((await s.leadRef.get()).data().sampleAgent.enabled, true);
+});
+
+test('el brief también guarda silencio sin generar ni perder su confirmación pendiente', async () => {
+  const s = setup(async () => ({ brief: complete(), action: 'generate', resumeShouldReply: false, reply: '', packageId: 'basic', audioMoment: 'welcome' }));
+  await s.leadRef.update({ 'sampleAgent.brief': complete(), 'sampleAgent.confirmationHash': 'pending-hash', 'sampleAgent.status': 'awaiting_confirmation' });
+  await s.receive('Ya contestó Sergio', 'brief-manual');
+  const lead = (await s.leadRef.get()).data();
+  assert.equal(s.jobs.length, 0);
+  assert.equal(s.replies.length, 0);
+  assert.equal(lead.sampleAgent.confirmationHash, 'pending-hash');
+  assert.equal(lead.sampleAgent.status, 'awaiting_confirmation');
+  assert.equal(lead.sampleAgent.enabled, true);
+});
+
+test('mensaje manual idéntico al del bot conserva autoría y audio fallido conserva contenido desconocido', async () => {
+  const rows = [
+    { id: 'audio', sender: 'business', origin: 'advisor', mediaType: 'audio_ptt', mediaUrl: 'audio', timestamp: new Date(2000) },
+    { id: 'manual', sender: 'business', origin: 'advisor', content: 'Sí', timestamp: new Date(1000) },
+    { id: 'auto', sender: 'business', origin: 'automation', content: 'Otro envío automático' },
+  ];
+  const leadRef = { collection: () => ({ orderBy: () => ({ limit: () => ({ get: async () => ({ docs: rows.map(row => ({ id: row.id, data: () => row, ref: { update: async () => {} } })) }) }) }) }) };
+  const context = await createSampleConversationContextLoader({ transcribe: async () => { throw Error('unavailable'); } })({ leadRef, history: [{ role: 'assistant', text: 'Sí' }] });
+  assert.equal(context[0].outsideAgent, false);
+  assert.equal(context[1].outsideAgent, true);
+  assert.equal(context[2].origin, 'advisor');
+  assert.equal(context[2].timestamp, 2000);
+  assert.match(context[2].text, /contenido desconocido/);
+});
+
+test('audio manual posterior a la duda sin transcripción espera sin IA y la siguiente pregunta puede continuar', async () => {
+  let context = [{ role: 'customer', text: '¿Cuándo entregas?' }, { role: 'business', origin: 'advisor', mediaType: 'audio_ptt', text: '[Archivo sin transcripción; contenido desconocido]' }];
+  let calls = 0;
+  const s = setup(undefined, undefined, {
+    loadConversationContext: async () => context,
+    extractSales: async () => { calls++; return { reply: 'Sí, se adapta a ambos dispositivos.' }; },
+  });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.sales': { contactName: 'Juan', activity: 'Universidad', objective: 'Presencia', basicExamplesSent: true } });
+  await s.receive('¿Cuándo entregas?', 'audio-answered');
+  assert.equal(calls, 0);
+  assert.equal(s.replies.length, 0);
+  context = [...context, { role: 'customer', text: '¿También en móvil?' }];
+  await s.receive('¿También en móvil?', 'audio-next-question');
+  assert.equal(calls, 1);
+  assert.deepEqual(s.replies, ['Sí, se adapta a ambos dispositivos.']);
+});

@@ -415,3 +415,94 @@ test('la bienvenida manual avisa si falta la grabación y respeta atención huma
   h.rows.get('leads/lead').humanControl = true;
   await assert.rejects(h.service.startWelcome('lead', user), /atención humana/);
 });
+
+test('activar después de invitación manual y sí continúa con lo pendiente sin volver a ofrecer muestra', async () => {
+  const brief = normalizeConversationBrief({ ...complete(), logoChoice: 'pending' });
+  const h = harness({
+    extractSales: async ({ conversationContext, reactivation }) => {
+      assert.equal(reactivation, true);
+      assert.equal(conversationContext.at(-2).origin, 'advisor');
+      assert.match(conversationContext.at(-2).text, /quieres que te haga una muestra/i);
+      assert.equal(conversationContext.at(-1).text, 'Sí');
+      return { contactName: 'Miguel', nextStep: 'accept_sample' };
+    },
+    resolveLegacyMode: async ({ history, reactivation }) => { assert.equal(reactivation, true); assert.equal(history.at(-1).role, 'customer'); return 'sample_brief'; },
+    extract: async ({ brief: seed, message, conversationContext }) => {
+      assert.equal(seed.companyName, brief.companyName);
+      assert.equal(message.advisorSampleAccepted, true);
+      assert.equal(conversationContext.at(-2).role, 'business');
+      return { brief, action: 'ask', reply: '¿Tienes el logo del taller?' };
+    },
+    generate: async () => assert.fail('La aceptación no genera una muestra sin datos'),
+  });
+  Object.assign(h.rows.get('leads/lead').sampleAgent, { enabled: false, mode: WEBSITE_SALES_MODE, status: 'paused', brief });
+  h.rows.set('leads/lead/messages/offer', { sender: 'business', origin: 'advisor', content: '¿Quieres que te haga una muestra?', timestamp: new Date(Date.now() + 1000) });
+  h.rows.set('leads/lead/messages/yes', { sender: 'lead', content: 'Sí', timestamp: new Date(Date.now() + 2000) });
+  const result = await h.service.activate('lead', user);
+  assert.deepEqual(h.sends.map(item => item[1]), ['¿Tienes el logo del taller?']);
+  assert.equal(result.sampleAgent.mode, 'sample_brief');
+  assert.equal(result.sampleAgent.sales.sampleAccepted, true);
+  assert.equal(result.sampleAgent.sales.contactName, 'Miguel');
+  assert.equal(result.sampleAgent.enabled, true);
+  assert.equal(result.generated, false);
+  assert.equal(result.sampleAgent.brief.objective, brief.objective);
+});
+
+test('la oferta manual por audio se transcribe y persiste antes de resolver la aceptación', async () => {
+  let transcriptions = 0;
+  const h = harness({
+    transcribe: async () => { transcriptions++; return '¿Quieres que prepare una muestra para tu taller?'; },
+    extractSales: async ({ history }) => { assert.match(history.at(-2).text, /prepare una muestra/); return { nextStep: 'accept_sample' }; },
+    resolveLegacyMode: async () => 'sample_brief',
+    extract: async ({ message }) => { assert.equal(message.advisorSampleAccepted, true); return { brief: normalizeConversationBrief({ ...complete(), logoChoice: 'pending' }), action: 'ask', reply: '¿Tienes logo?' }; },
+    generate: async () => assert.fail('No debe generar'),
+  });
+  Object.assign(h.rows.get('leads/lead').sampleAgent, { mode: WEBSITE_SALES_MODE, enabled: false });
+  h.rows.set('leads/lead/messages/offer', { sender: 'business', origin: 'advisor', mediaType: 'audio_ptt', mediaUrl: 'https://storage.googleapis.com/test/advisor.ogg', timestamp: new Date(Date.now() + 1000) });
+  h.rows.set('leads/lead/messages/yes', { sender: 'lead', content: 'Sí, por favor', timestamp: new Date(Date.now() + 2000) });
+  const result = await h.service.activate('lead', user);
+  assert.equal(result.sampleAgent.mode, 'sample_brief');
+  assert.equal(transcriptions, 1);
+  assert.match(h.rows.get('leads/lead/messages/offer').transcription, /prepare una muestra/);
+  assert.equal(h.sends.length, 1);
+});
+
+test('aceptar la invitación con datos completos pide confirmar el brief antes de generar', async () => {
+  const h = harness({ extractSales: async () => ({ nextStep: 'accept_sample' }), resolveLegacyMode: async () => 'sample_brief',
+    extract: async () => ({ brief: complete(), action: 'confirm' }), generate: async () => assert.fail('Falta confirmar los datos del brief') });
+  Object.assign(h.rows.get('leads/lead').sampleAgent, { mode: WEBSITE_SALES_MODE, enabled: false, brief: complete() });
+  h.rows.set('leads/lead/messages/offer', { sender: 'business', origin: 'advisor', content: '¿Quieres que te haga una muestra?', timestamp: new Date(Date.now() + 1000) });
+  h.rows.set('leads/lead/messages/yes', { sender: 'lead', content: 'Sí', timestamp: new Date(Date.now() + 2000) });
+  const [first, second] = await Promise.all([h.service.activate('lead', user), h.service.activate('lead', user)]);
+  assert.equal(first.generated, false);
+  assert.equal(second.generated, false);
+  assert.equal(h.sends.length, 1);
+  assert.match(h.sends[0][1], /¿Confirmas/);
+  assert.equal(first.sampleAgent.status, 'awaiting_confirmation');
+  assert.equal(first.sampleAgent.sales.sampleAccepted, true);
+});
+
+test('un sí sobre otra pregunta o una aceptación retirada no inicia el brief', async () => {
+  for (const conversation of [
+    ['¿Quieres una muestra?', '¿Ya tienes dominio?', 'Sí'],
+    ['¿Quieres una muestra?', 'Sí', 'Mejor no, después lo reviso'],
+  ]) {
+    const preview = await buildReactivationPreview({ lead: { sampleAgent: { mode: WEBSITE_SALES_MODE } },
+      messages: conversation.map((content, index) => ({ sender: index === conversation.length - 1 || content === 'Sí' ? 'lead' : 'business', content })),
+      extractSales: async () => ({ nextStep: 'accept_sample' }),
+      resolveLegacyMode: async () => WEBSITE_SALES_MODE,
+      extract: async () => assert.fail('No hay aceptación vigente'),
+    });
+    assert.equal(preview.mode, WEBSITE_SALES_MODE);
+    assert.notEqual(preview.sales.sampleAccepted, true);
+  }
+});
+
+test('una campaña nueva no convierte el sí antiguo en una muestra nueva', async () => {
+  const preview = await buildReactivationPreview({ lead: { sampleAgent: { mode: WEBSITE_SALES_MODE } },
+    messages: [{ sender: 'business', content: '¿Quieres una muestra?' }, { sender: 'lead', content: 'Sí' }, { sender: 'lead', content: 'Hola, tengo un negocio y quiero información sobre la página web de $990 al año' }],
+    extractSales: async () => ({ nextStep: 'accept_sample' }), resolveLegacyMode: async () => assert.fail('No debe validar el consentimiento viejo'), extract: async () => assert.fail('No debe iniciar el brief'),
+  });
+  assert.equal(preview.mode, WEBSITE_SALES_MODE);
+  assert.notEqual(preview.sales.sampleAccepted, true);
+});

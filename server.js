@@ -1,5 +1,6 @@
 // server.js - COMPLETO CON SISTEMA DE PIN + STRIPE WEBHOOK FIX
 import express from 'express';
+import { asAdvisorMessage } from './services/hybridConversation.js';
 import cors from 'cors';
 import bodyParser from 'body-parser';
 import dotenv from 'dotenv';
@@ -7253,11 +7254,11 @@ app.post('/api/whatsapp/send-message', async (req, res) => {
       }
     }
     await pauseSalesAutomation(db.collection('leads').doc(String(leadId)));
-    const result = await sendMessageToLead(leadId, message, {
+    const result = await asAdvisorMessage(() => sendMessageToLead(leadId, message, {
       replyToWaMessageId,
       replyPreview,
       replySender,
-    });
+    }));
     const safeSalesBrainEventId = String(salesBrainEventId || '').trim();
     const safeSalesBrainDecision = String(salesBrainDecision || '').trim();
     if (safeSalesBrainEventId && ['accepted', 'edited'].includes(safeSalesBrainDecision)) {
@@ -7719,7 +7720,7 @@ app.post('/api/whatsapp/followup-actions/send', async (req, res) => {
     }
 
     await pauseSalesAutomation(db.collection('leads').doc(safeLeadId));
-    const result = await sendMessageToLead(safeLeadId, message, {});
+    const result = await asAdvisorMessage(() => sendMessageToLead(safeLeadId, message, {}));
 
     // Deja rastro del seguimiento manual en el lead (para metricas/visibilidad).
     await db.collection('leads').doc(safeLeadId).set({
@@ -7766,7 +7767,7 @@ app.post('/api/whatsapp/send-image', async (req, res) => {
     }
 
     await pauseSalesAutomation(db.collection('leads').doc(String(leadId)));
-    const result = await sendImageToLead(String(leadId), String(imageUrl), String(caption || ''));
+    const result = await asAdvisorMessage(() => sendImageToLead(String(leadId), String(imageUrl), String(caption || '')));
     return res.json(result);
   } catch (error) {
     console.error('Error enviando imagen por WhatsApp:', error);
@@ -7815,13 +7816,13 @@ app.post('/api/whatsapp/send-media-url', async (req, res) => {
     }
 
     await pauseSalesAutomation(db.collection('leads').doc(safeLeadId));
-    const result = await sendMediaUrlToLead(safeLeadId, {
+    const result = await asAdvisorMessage(() => sendMediaUrlToLead(safeLeadId, {
       mediaType: safeMediaType,
       mediaUrl: safeMediaUrl,
       caption: String(caption || ''),
       fileName: String(fileName || ''),
       mimeType: String(mimeType || ''),
-    });
+    }));
     return res.json(result);
   } catch (error) {
     console.error('Error enviando multimedia por WhatsApp:', {
@@ -7874,10 +7875,10 @@ app.post('/api/whatsapp/send-audio-url', async (req, res) => {
       return fallback;
     };
 
-    const result = await sendAudioUrlToLead(String(leadId), String(audioUrl), {
+    const result = await asAdvisorMessage(() => sendAudioUrlToLead(String(leadId), String(audioUrl), {
       ptt: boolFromRequest(ptt, true),
       forwarded: boolFromRequest(forwarded, true),
-    });
+    }));
     return res.json({ success: true, result });
   } catch (error) {
     console.error('Error reenviando audio por URL:', error);
@@ -8121,11 +8122,11 @@ app.post(
         mimetype: sourceMime,
         bytes: sourceSizeBytes,
       });
-      await sendAudioMessage(target, sourcePath, {
+      await asAdvisorMessage(() => sendAudioMessage(target, sourcePath, {
         ptt: finalPtt,
         forwarded: shouldForward,
         mimetype: sourceMime,
-      });
+      }));
       const safeSalesBrainEventId = String(salesBrainEventId || '').trim();
       if (leadId && safeSalesBrainEventId) {
         await recordSellerFeedback({
