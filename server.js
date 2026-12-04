@@ -117,6 +117,7 @@ import { registerSampleProgressRoutes } from './services/sampleProgress.js';
 import { registerSampleRecoveryRoutes } from './services/sampleRecovery.js';
 import { registerSampleFunnelRoutes, recordProposalDelivery, recordProposalOpen } from './services/sampleFunnel.js';
 import { registerAiPageEditorRoutes } from './services/aiPageEditor.js';
+import { registerProSampleRoutes } from './services/proSampleRoutes.mjs';
 import { configureOpenAiUsage } from './services/openAiUsage.js';
 import { createSampleAudioTranscriber } from './services/sampleAudioTranscription.js';
 import { registerSampleAgentAudioRoutes, createSampleFlowAudioSender, loadSampleFlowAudioOptions } from './services/sampleAgentAudioLibrary.js';
@@ -4064,6 +4065,7 @@ app.post('/api/whatsapp/send-direct', async (req, res) => {
 });
 
 app.use('/api/admin', rejectClienteTokenOnAdminRoutes);
+registerProSampleRoutes(app, { admin, db });
 
 // SuperAdmin: agrega un negocio nuevo a la cuenta de un cliente y activa su plan.
 app.post('/api/admin/account/add-negocio', adminAddNegocio);
