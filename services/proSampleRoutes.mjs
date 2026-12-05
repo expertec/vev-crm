@@ -1,3 +1,4 @@
+import { startProSampleReconciler } from './proSampleReconciler.mjs';
 import { resolveNs } from 'node:dns/promises';
 import { createProSampleHandler, createSampleRepository } from './proSampleDomains.mjs';
 
@@ -44,4 +45,5 @@ export function registerProSampleRoutes(app, options) {
   };
   app.get('/api/admin/pro-samples', endpoint);
   app.post('/api/admin/pro-samples', endpoint);
+  return options.background === false ? () => {} : startProSampleReconciler(options);
 }

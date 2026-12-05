@@ -1,72 +1,80 @@
-# Muestras Pro con subdominio de Negocios Web
+# Muestras Pro automáticas: Vercel + Cloudflare
 
-SuperAdmin → **Muestras Pro** permite pegar la URL principal de producción de un proyecto independiente (`https://universidad-cristiana.vercel.app`) y obtener `https://universidad-cristiana.negociosweb.mx`. El nombre se sugiere automáticamente y puede editarse antes de crear el enlace.
+SuperAdmin → **Muestras Pro**: pegar la URL principal de producción de un proyecto Vercel, revisar el nombre sugerido y generar el enlace bajo `negociosweb.mx`.
 
-La integración agrega un dominio nativo al proyecto de origen en Vercel. El navegador conserva el subdominio de NW y las rutas y recursos se sirven desde el proyecto Astro. No utiliza iframes, redirecciones a vercel.app, ni un proxy del panel. El enlace sigue la producción del proyecto, incluidos sus futuros despliegues; no fija una captura de un deployment concreto. La URL original de Vercel sigue existiendo, pero no es necesario compartirla.
+El Core en `crm-nw/server` identifica el proyecto, asigna el subdominio en Vercel, obtiene los registros recomendados, crea el CNAME y los TXT de propiedad en Cloudflare y solicita la validación. Un reconciliador del Core continúa verificando DNS y HTTPS en segundo plano. El panel actualiza el estado automáticamente mientras está visible; al quedar listo habilita copiar y abrir.
 
-## Configuración del servidor
+Los pendientes guardados antes de esta actualización también son recogidos por el reconciliador. No es necesario agregarlos otra vez ni editar registros manualmente. La propagación y emisión del certificado dependen de los proveedores, de modo que no se promete activación inmediata.
 
-En el servidor Core `crm-nw/server` (Render):
+## Configuración inicial en Render (una sola vez)
 
-- `VERCEL_TOKEN`: token con acceso a los proyectos de las muestras y a los dominios/DNS administrados del equipo. Nunca `NEXT_PUBLIC_*`.
-- `VERCEL_TEAM_ID`: equipo propietario de los proyectos y de negociosweb.mx. Se acepta `VERCEL_ORG_ID` como alternativa. Para proyectos personales se omite.
-- `VERCEL_PROJECT_ID`: ID del proyecto de la plataforma; se utiliza además para impedir que se registre el propio panel como muestra.
-- Firebase Admin existente del Core. Se verifica el token con revocación y se exige rol `superadmin`/`super_admin` en claims verificados o en `users/{uid}`, o claim `superAdmin: true`. Un usuario marcado inactivo queda rechazado. No se necesita una allowlist adicional para esta función.
+- `VERCEL_TOKEN`: acceso al equipo/proyectos de las muestras.
+- `VERCEL_TEAM_ID`: equipo propietario. Se admite `VERCEL_ORG_ID`; omitir para proyectos personales.
+- `VERCEL_PROJECT_ID`: proyecto de la plataforma, para evitar usarlo como muestra.
+- `CLOUDFLARE_DNS_API_TOKEN`: token Cloudflare con **Zone DNS Edit** y **Zone Read**, limitado a la zona **negociosweb.mx**.
+- Se reutiliza `CLOUDFLARE_API_TOKEN` si no hay token DNS dedicado y tiene esos permisos. La integración de correo existente conserva sus archivos y credenciales.
+- `CLOUDFLARE_ZONE_ID` es opcional. Si se omite, el Core encuentra la zona activa por su nombre; si se proporciona, valida que corresponda a negociosweb.mx.
 
-NW usa `CORE_API_BASE` (server-only) o `NEXT_PUBLIC_CORE_API_BASE` ya existentes para comunicar su ruta con el Core. No necesita copiar el token de Vercel ni ejecutar la lógica de dominios en Next.js.
+El token es server-only y se guarda en Environment de Render, nunca en el navegador, Firebase público, Git ni variables NEXT_PUBLIC. No hace falta crear un token por cliente.
 
-Publicar también `firestore.rules`. `ProSampleDomainsPrivate` debe quedar cerrado al navegador y excluido del wildcard para usuarios autenticados. No basta con agregar una regla deny: Firestore combina reglas coincidentes con OR. Solo el servidor escribe y consulta esta colección.
+Cloudflare: https://dash.cloudflare.com/profile/api-tokens → Create Token → Edit zone DNS. Agregar Zone Read y limitar recursos a negociosweb.mx. Crear el token y guardarlo directamente en Render. La integración no puede crear credenciales de una cuenta Cloudflare por sí misma.
 
-La configuración de Vercel para esta función pertenece a Render. No se modificaron archivos .env ni se crearon dominios o registros DNS reales. No se desplegaron el Core, el panel ni las reglas en esta entrega.
+## Publicación
 
-## DNS y HTTPS
+1. Publicar el Core de Render con los módulos de DNS y reconciliación. `registerProSampleRoutes(app, { admin, db })` ya está montado en server.js y ahora inicia también el reconciliador.
+2. Publicar NW para activar la actualización automática del panel y sus mensajes nuevos.
+3. Configurar el token inicial si Render aún no tiene uno con permisos DNS. Los pendientes se recuperan al iniciar el Core.
 
-El panel consulta la recomendación DNS actual de Vercel para el proyecto; no utiliza una IP fija ni un CNAME genérico inventado.
+No se modificaron archivos .env, el servidor de correo, las reglas de Storage ni las reglas de Firestore en esta ampliación. Se sigue usando la colección server-only `ProSampleDomainsPrivate`, protegida por las reglas ya preparadas para esta función.
 
-1. Si el DNS existente/wildcard ya resuelve correctamente hacia Vercel, basta la asignación del dominio al proyecto y su verificación.
-2. Si hace falta un CNAME y los nameservers autoritativos de negociosweb.mx son de Vercel, el panel consulta los registros existentes y crea únicamente el registro exacto nuevo. No modifica registros anteriores ni la configuración del dominio raíz.
-3. Si el DNS lo administra otro proveedor, o existe un registro diferente, el panel muestra el CNAME recomendado para configurarlo allí. Esa automatización necesita acceso al proveedor DNS; disponer únicamente de una URL vercel.app no concede permisos DNS.
-4. Tras propagación, pulsa **Verificar**. El panel comprueba propiedad/configuración en Vercel y que el enlace responda por HTTPS. No marca listo si hay bloqueo de acceso, error, certificado pendiente o redirección fuera del subdominio.
+## Protección de registros existentes
 
-La verificación automática puede necesitar más de un intento por propagación DNS/TLS. No hay polling ni cron permanente: el botón reintenta la misma muestra de forma idempotente. No se mueve un dominio que esté asignado a otro proyecto.
+El cliente DNS es específico de muestras Pro:
 
-## Uso
+- Solo nombres directos válidos bajo negociosweb.mx; se excluyen nombres reservados de la plataforma.
+- El CNAME usa exclusivamente el destino recomendado por Vercel para el proyecto. Se crea con `proxied: false` y TTL automático.
+- Si ya existe el mismo CNAME, no se duplica. Si está proxied, únicamente ese registro se cambia a DNS only.
+- Si existe un A/AAAA u otro CNAME diferente en ese subdominio, se marca conflicto y no se reemplaza.
+- Cada TXT se añade en `_vercel.negociosweb.mx` sin reemplazar los otros TXT existentes. Su valor debe verificar precisamente el dominio de la muestra.
+- No se borran registros, no se alteran MX/correos, no se cambian nameservers y no se mueve el dominio raíz.
+- Los errores de permisos o configuración aparecen como “Conectar Cloudflare”. No se marca un enlace como listo si falta propiedad, DNS, HTTPS o acceso público.
 
-- Pegar URL HTTPS de raíz del proyecto (también se acepta sin protocolo).
-- Revisar el subdominio sugerido y, opcionalmente, agregar el nombre del cliente.
-- **Generar enlace profesional**.
-- Cuando aparezca **Listo para compartir**, usar **Copiar enlace para el cliente**.
-- Si está pendiente, expandir la fila para ver DNS/verificación y usar **Verificar** después de corregirlo.
+## Recuperación automática
 
-No se aceptan enlaces de preview no promovidos a producción, hosts externos, puertos, credenciales, rutas, parámetros, subdominios reservados o nombres de más de 63 caracteres. Tampoco se reemplazan dominios asociados a negocios existentes en la colección Negocios.
+El reconciliador arranca con el Core y consulta pendientes cada 30 segundos. Procesa como máximo tres por ciclo, respeta las reservas y programa intervalos crecientes de hasta cinco minutos por muestra. Los estados y fechas se guardan en Firestore, por lo que puede recuperar pendientes después de reinicios.
 
-El resultado no cambia los metadatos, canonical, indexación ni redirecciones internas de la web Astro. Mantener `noindex` en la muestra si es una propuesta y configurar el dominio final/canonical en su proyecto al lanzarla. La protección de acceso del despliegue de Vercel también se gestiona en ese proyecto.
+Cada intento conserva lease y token de operación para evitar que procesos concurrentes sobrescriban el estado. La verificación se limita a 60 intentos o 24 horas; si se agota, queda un error explícito y el operador puede iniciar otro intento con Verificar. El proceso de Render debe estar activo para ejecutar el trabajo; al reanudarlo recupera los pendientes guardados.
 
-## Arquitectura y pruebas
+El panel solo hace GET para actualizar el estado: no repite publicaciones por su cuenta. Refresca cada 15 segundos durante los primeros cinco minutos y luego cada minuto, pausa al ocultar la pestaña y se detiene cuando no quedan pendientes o falla la sesión.
 
-- `src/features/proSamples/domainInput.mjs`: validación compartida y sugerencia de nombre.
-- `src/Pages/SuperAdminProSamplesTab.jsx`: formulario, historial, estados, copiar, abrir y verificar.
-- `app/api/admin/pro-samples/route.js` y `src/server/proSamplesCoreProxy.mjs`: BFF de NW que reenvía la solicitud y el ID token de Firebase al Core. Bloqueado en client portal only.
-- `crm-nw/server/services/proSampleRoutes.mjs`: autenticación real del Core y registro GET/POST en Express. Montado en `server.js` después del rechazo de tokens de cliente para rutas admin.
-- `crm-nw/server/services/proSampleDomains.mjs`: API Vercel, detección de proyecto, reservas transaccionales, DNS y comprobación HTTPS.
-- `crm-nw/server/services/proSampleDomainInput.mjs`: validación independiente del frontend. Es la misma validación de entradas que usa el panel; ambas se conservan en sus repositorios.
-- `ProSampleDomainsPrivate/{subdominio}`: asignación, estado, actor, timestamps y lease. Sin tokens de proveedores.
+## Arquitectura
 
-Las reservas evitan que dos solicitudes asignen el mismo nombre a proyectos diferentes. El lease vence a los tres minutos y el identificador de operación impide que un proceso antiguo sobrescriba un reintento posterior. Los fallos después de una asignación externa conservan el registro para poder reintentar sin duplicar dominios. No se elimina una reserva automáticamente después de un fallo externo.
+- NW `src/Pages/SuperAdminProSamplesTab.jsx`: formulario, historial, estados y actualización automática.
+- NW `src/features/proSamples/sampleRequest.mjs`: acceso directo al Core, con Firebase y sin cookies; evita el tramo del dominio negociosweb.mx que devolvió HTML 502 de Cloudflare.
+- NW `src/features/proSamples/readSampleResponse.mjs`: errores JSON/HTML legibles sin mostrar HTML crudo ni tokens.
+- NW `app/api/admin/pro-samples/route.js`: BFF conservado por compatibilidad; no es el camino principal del formulario.
+- Core `services/proSampleRoutes.mjs`: Express y autenticación con token Firebase verificado con revocación. Exige superadmin/super_admin en claims o users, o superAdmin=true; rechaza usuarios inactivos.
+- Core `services/proSampleDomains.mjs`: asignación en Vercel, snapshots y verificación HTTPS.
+- Core `services/proSampleCloudflare.mjs`: cliente DNS limitado a esta zona, CNAME y TXT necesarios.
+- Core `services/proSampleReconciler.mjs`: comprobaciones y recuperación en segundo plano.
+
+La URL original vercel.app sigue existiendo. El cliente recibe el subdominio de NW, que sirve directamente el proyecto Astro y sigue su producción. No hay iframe ni proxy de contenido. La indexación/canonical de la web Astro se configura por separado.
+
+## Validación
 
 ```sh
-# En NW
-node --test src/server/proSamplesCoreProxy.test.mjs
-# En crm-nw/server
-node --test tests/proSampleDomains.test.mjs tests/proSampleRoutes.test.mjs
+# Core
+node --test tests/proSampleDomains.test.mjs tests/proSampleRoutes.test.mjs tests/proSampleCloudflare.test.mjs tests/proSampleReconciler.test.mjs
+# NW
+node --test src/features/proSamples/sampleRequest.test.mjs src/features/proSamples/readSampleResponse.test.mjs src/server/proSamplesCoreProxy.test.mjs
 ```
 
-Pruebas con almacenamiento y proveedor simulados: autenticación en lectura/escritura, dominios reservados, aislamiento de equipos, producción, idempotencia, interrupción después de asignar dominio, exclusión de negocios existentes, concurrencia, fencing, DNS existente/externo, no filtración de tokens, errores de HTTPS/acceso y redirecciones. La comprobación de reglas incluida es estática; no sustituye ejecutar las reglas en un emulador antes de su publicación. Las capturas del panel usan fixtures aisladas: no prueban DNS o permisos reales de Vercel. La migración al Core agrega pruebas específicas de autenticación por rol, Express y proxy de NW; no inicia el Core completo ni sus tareas/servicios externos.
+Pruebas con proveedores y almacenamiento simulados: autenticación, roles, DNS-only, TXT existentes, idempotencia, respuesta perdida después de crear un registro, conflictos, zona incorrecta, scope de verificaciones, permisos, propagación, leases, límites del worker y recuperación de pendientes antiguos. Las capturas del panel usan fixtures y no prueban permisos reales de Cloudflare.
 
-Referencias oficiales:
-- https://vercel.com/docs/rest-api/aliases/get-an-alias
+La configuración inicial y los cambios de DNS reales no se probaron con credenciales de producción en esta entrega. No se iniciaron el Core completo, WhatsApp, correo ni tareas comerciales durante las pruebas.
+
+Referencias:
+- https://developers.cloudflare.com/api/resources/dns/subresources/records/methods/create/
+- https://developers.cloudflare.com/fundamentals/api/get-started/create-token/
 - https://vercel.com/docs/rest-api/projects/add-a-domain-to-a-project
-- https://vercel.com/docs/rest-api/projects/get-a-project-domain
 - https://vercel.com/docs/rest-api/domains/get-a-domain-s-configuration
-- https://vercel.com/docs/rest-api/dns/list-existing-dns-records
-- https://vercel.com/docs/rest-api/dns/create-a-dns-record

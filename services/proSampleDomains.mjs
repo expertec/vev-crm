@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { cloudflareDnsConfigured, createProSampleCloudflare } from './proSampleCloudflare.mjs';
 import { SAMPLE_ROOT_DOMAIN, normalizeSampleLabel, parseVercelSource, sampleError } from './proSampleDomainInput.mjs';
 
 const COLLECTION = 'ProSampleDomainsPrivate';
@@ -6,7 +7,7 @@ const enc = encodeURIComponent;
 const timestamp = () => new Date().toISOString();
 
 export function sampleConfiguration(env) {
-  return { configured: Boolean(env.VERCEL_TOKEN), missing: env.VERCEL_TOKEN ? [] : ['VERCEL_TOKEN'], rootDomain: SAMPLE_ROOT_DOMAIN };
+  return { configured: Boolean(env.VERCEL_TOKEN), missing: env.VERCEL_TOKEN ? [] : ['VERCEL_TOKEN'], rootDomain: SAMPLE_ROOT_DOMAIN, dnsAutomation: { provider: 'cloudflare', configured: cloudflareDnsConfigured(env) } };
 }
 
 export function createSampleRepository(db, now = timestamp) {
@@ -15,6 +16,17 @@ export function createSampleRepository(db, now = timestamp) {
     async list() {
       const snapshot = await collection.orderBy('updatedAt', 'desc').limit(100).get();
       return snapshot.docs.map(doc => doc.data());
+    },
+    async listPending() {
+      const snap = await collection.where('status', 'in', ['pending_dns', 'pending_verification', 'pending_https', 'configuring', 'needs_setup', 'error']).limit(100).get();
+      return snap.docs.map(doc => doc.data());
+    },
+    async stopAutomatic(label) {
+      await db.runTransaction(async tx => {
+        const ref = collection.doc(label), previous = (await tx.get(ref)).data();
+        if (!previous || previous.status === 'ready' || previous.leaseUntil > now()) return;
+        tx.set(ref, { ...previous, status: 'error', autoNextCheckAt: '', autoStopped: true, message: 'No se confirmó el dominio dentro del plazo automático. Usa Verificar para iniciar otro intento.', updatedAt: now() });
+      });
     },
     async get(label) { return (await collection.doc(label).get()).data() || null; },
     async reserve(input, uid) {
@@ -26,7 +38,7 @@ export function createSampleRepository(db, now = timestamp) {
         const previous = (await tx.get(ref)).data();
         if (previous && (previous.projectId !== input.projectId || previous.teamId !== input.teamId)) throw sampleError('Este subdominio ya está vinculado a otra web.', 409, 'DOMAIN_IN_USE');
         if (previous?.leaseUntil && previous.leaseUntil > now()) throw sampleError('Esta muestra se está configurando. Espera un momento y vuelve a verificar.', 409, 'SAMPLE_BUSY');
-        tx.set(ref, { ...previous, ...input, status: 'configuring', message: 'Configurando el enlace.', updatedAt: now(), createdAt: previous?.createdAt || now(), createdBy: previous?.createdBy || uid, updatedBy: uid, lease, leaseUntil: new Date(Date.parse(now()) + 180000).toISOString() });
+        tx.set(ref, { ...previous, ...input, status: 'configuring', message: 'Configurando el enlace y el DNS automáticamente.', autoAttempts: Number(previous?.autoAttempts || 0) + 1, autoStopped: false, autoUntil: previous?.autoUntil > now() ? previous.autoUntil : new Date(Date.parse(now()) + 86400000).toISOString(), autoNextCheckAt: new Date(Date.parse(now()) + 60000).toISOString(), updatedAt: now(), createdAt: previous?.createdAt || now(), createdBy: previous?.createdBy || uid, updatedBy: uid, lease, leaseUntil: new Date(Date.parse(now()) + 180000).toISOString() });
       });
       return lease;
     },
@@ -34,7 +46,9 @@ export function createSampleRepository(db, now = timestamp) {
       return db.runTransaction(async tx => {
         const ref = collection.doc(label), previous = (await tx.get(ref)).data();
         if (!previous || previous.lease !== lease) throw sampleError('La configuración cambió. Recarga la lista.', 409, 'SAMPLE_CHANGED');
-        const record = { ...previous, ...patch, lease: '', leaseUntil: '', updatedAt: now() };
+        const pending = ['pending_dns', 'pending_verification', 'pending_https', 'needs_setup'].includes(patch.status) || patch.autoRetryable === true;
+        const delay = Math.min(300000, 30000 * (2 ** Math.min(Number(previous.autoAttempts || 1), 4)));
+        const record = { ...previous, ...patch, autoRetryable: patch.autoRetryable === true, autoNextCheckAt: pending ? new Date(Date.parse(now()) + delay).toISOString() : '', lease: '', leaseUntil: '', updatedAt: now() };
         tx.set(ref, record);
         return record;
       });
@@ -48,6 +62,7 @@ export function publicSample(record) {
 }
 
 export function createProSampleService({ repository, env = process.env, fetchImpl = fetch, resolveNs, now = timestamp }) {
+  const cloudflare = createProSampleCloudflare({ env, fetchImpl });
   const teamId = String(env.VERCEL_TEAM_ID || env.VERCEL_ORG_ID || '').trim();
   async function api(path, { method = 'GET', body, query = {}, optional404 = false } = {}) {
     if (!env.VERCEL_TOKEN) throw sampleError('Configura VERCEL_TOKEN en el servidor para conectar las muestras.', 503, 'VERCEL_NOT_CONFIGURED');
@@ -125,15 +140,30 @@ export function createProSampleService({ repository, env = process.env, fetchImp
   }
 
   async function inspect(record, projectDomain) {
-    const config = await api(`/v6/domains/${enc(record.domain)}/config`, { query: { projectIdOrName: record.projectId } });
+    let config = await api(`/v6/domains/${enc(record.domain)}/config`, { query: { projectIdOrName: record.projectId } });
     const dns = dnsInstructions(config, record.label);
-    let dnsAction = 'none';
-    if (config.misconfigured !== false) {
-      try { dnsAction = await createDnsIfManaged(dns); }
-      catch { dnsAction = 'manual'; }
-      return { status: 'pending_dns', message: dnsAction === 'conflict' ? 'Existe un registro DNS diferente. Revísalo antes de compartir; no se sobrescribió.' : dnsAction === 'created' ? 'Registro DNS creado. Espera la propagación y pulsa Verificar.' : 'El subdominio está vinculado. Falta completar o propagar DNS y HTTPS.', dns, dnsAction, verification: projectDomain.verification || [] };
+    let automation = null, dnsAction = 'none';
+    let nameservers = [];
+    if (resolveNs && (config.misconfigured !== false || projectDomain.verified !== true)) {
+      nameservers = await Promise.race([resolveNs(SAMPLE_ROOT_DOMAIN), new Promise(resolve => { const timer = setTimeout(() => resolve([]), 3000); timer.unref?.(); })]).catch(() => []);
     }
-    if (projectDomain.verified !== true) return { status: 'pending_verification', message: 'Vercel solicita verificar la propiedad del dominio.', dns, verification: projectDomain.verification || [] };
+    const onCloudflare = nameservers.length > 0 && nameservers.every(ns => /(?:^|\.)ns\.cloudflare\.com\.?$/i.test(ns));
+    if ((config.misconfigured !== false || projectDomain.verified !== true) && onCloudflare) {
+      try {
+        automation = await cloudflare.sync({ ...record, dns, verification: projectDomain.verification || [] });
+        dnsAction = 'automatic';
+        projectDomain = await api(`${domainPath(record.projectId, record.domain)}/verify`, { method: 'POST' }).catch(() => projectDomain);
+        config = await api(`/v6/domains/${enc(record.domain)}/config`, { query: { projectIdOrName: record.projectId } });
+      } catch (error) {
+        const setup = ['CLOUDFLARE_DNS_NOT_CONFIGURED', 'CLOUDFLARE_DNS_PERMISSION_DENIED', 'CLOUDFLARE_ZONE_NOT_FOUND', 'CLOUDFLARE_ZONE_INVALID'].includes(error.code);
+        return { status: setup ? 'needs_setup' : error.code === 'CLOUDFLARE_DNS_CONFLICT' ? 'error' : 'pending_dns', message: error.message, dns, dnsAction: 'automatic', dnsAutomation: { provider: 'cloudflare', status: setup ? 'needs_setup' : 'failed', code: error.code }, verification: projectDomain.verification || [] };
+      }
+    } else if (config.misconfigured !== false) {
+      try { dnsAction = await createDnsIfManaged(dns); } catch { dnsAction = 'manual'; }
+    }
+    const common = { dns, dnsAction, dnsAutomation: automation, verification: projectDomain.verification || [] };
+    if (config.misconfigured !== false) return { ...common, status: 'pending_dns', message: automation ? 'DNS configurado automáticamente. Estamos esperando la propagación; el sistema seguirá verificando.' : dnsAction === 'conflict' ? 'Existe un registro DNS diferente. No se sobrescribió.' : dnsAction === 'created' ? 'Registro DNS creado automáticamente. Estamos esperando la propagación.' : 'Estamos comprobando la configuración DNS del dominio. La verificación continuará automáticamente.' };
+    if (projectDomain.verified !== true) return { ...common, status: 'pending_verification', message: automation ? 'TXT de propiedad agregado automáticamente. Esperando la confirmación de Vercel.' : 'Esperando la verificación de propiedad del dominio.' };
     // Check the generated HTTPS address without forwarding tokens or following off-domain redirects.
     let current = new URL(record.url);
     for (let step = 0; step < 4; step++) {
@@ -141,7 +171,7 @@ export function createProSampleService({ repository, env = process.env, fetchImp
       try { response = await fetchImpl(current.href, { method: 'GET', redirect: 'manual', cache: 'no-store', signal: AbortSignal.timeout(6000) }); }
       catch { return { status: 'pending_https', message: 'Esperando que el certificado HTTPS y el sitio estén disponibles. Vuelve a verificar.', dns }; }
       await response.body?.cancel?.();
-      if (response.status >= 200 && response.status < 300) return { status: 'ready', message: 'El enlace está listo para compartir.', dns, checkedAt: now() };
+      if (response.status >= 200 && response.status < 300) return { ...common, status: 'ready', message: 'El enlace está listo para compartir.', verification: [], checkedAt: now() };
       const location = response.headers.get('location');
       if (response.status >= 300 && response.status < 400 && location) {
         const next = new URL(location, current);
@@ -169,7 +199,7 @@ export function createProSampleService({ repository, env = process.env, fetchImp
         const result = await inspect(record, verifiedDomain);
         return publicSample(await repository.finish(label, lease, { ...result, errorCode: '' }));
       } catch (error) {
-        await repository.finish(label, lease, { status: 'error', message: error.message, errorCode: error.code || 'CONFIGURATION_FAILED' });
+        await repository.finish(label, lease, { status: 'error', message: error.message, errorCode: error.code || 'CONFIGURATION_FAILED', autoRetryable: error.status >= 500 });
         throw error;
       }
     },
