@@ -1,3 +1,4 @@
+import { sharedUnitId } from './services/businessUnits.js';
 // whatsappService.js - VERSIÓN CORREGIDA
 // 🔧 FIX APLICADO: Listener procesa 'notify' y 'append' recientes con deduplicación por messageId
 // Según documentación oficial de Baileys: https://baileys.wiki/docs/socket/receiving-updates/
@@ -16,7 +17,7 @@ import path from 'path';
 import axios from 'axios';
 import admin from 'firebase-admin';
 import { randomUUID } from 'node:crypto';
-import { createConversationMessagePersister } from './services/hybridConversation.js';
+import { createConversationMessagePersister, currentBusinessUnitContext } from './services/hybridConversation.js';
 import { isWebsiteCampaignTrigger } from './utils/websiteCampaignContext.js';
 import { WEBSITE_SALES_MODE } from './services/websiteSalesConversation.js';
 import { createWhatsAppPresence, attachWhatsAppPresence } from './services/whatsappPresence.js';
@@ -65,11 +66,20 @@ let socketGeneration = 0;
 let manualLogoutRequested = false;
 let manualLogoutSuppressReconnectUntil = 0;
 let whatsappLeadConversionTracker = null;
+let businessUnitHandler = null;
+export function setBusinessUnitHandler(handler) { businessUnitHandler = handler; }
 let sampleConversationHandler = null;
 let closingConversationHandler = null;
 export function setClosingConversationHandler(handler) { closingConversationHandler = handler; }
 export function setSampleConversationHandler(handler) {
   sampleConversationHandler = typeof handler === 'function' ? handler : null;
+}
+
+function assertBusinessUnitSender(lead = {}) {
+  const selected = sharedUnitId(lead);
+  const context = currentBusinessUnitContext();
+  if (!context?.routing && selected !== 'web' && context?.businessUnitId !== selected) throw new Error('Envía este mensaje desde la unidad de negocio seleccionada.');
+  if (context?.businessUnitId && context.channelId === 'dedicated') throw new Error('Este mensaje debe salir por el WhatsApp de la unidad.');
 }
 
 const localAuthFolder = '/var/data';
@@ -1913,7 +1923,8 @@ export async function connectToWhatsApp() {
             const msgData = {
               ...parsedMsgData,
               sender,
-              origin: 'advisor',
+              origin: businessUnitHandler?.isSending?.(leadRef.id) ? 'automation' : 'advisor',
+              ...(existingLeadData?.activeBusinessUnitId && existingLeadData.activeBusinessUnitId !== 'web' ? { businessUnitId: existingLeadData.activeBusinessUnitId, channelId: 'shared' } : {}),
               timestamp: tsNow,
             };
 
@@ -2100,6 +2111,16 @@ export async function connectToWhatsApp() {
             continue;
           }
 
+          if (businessUnitHandler) {
+            const handled = await businessUnitHandler.shared({ leadRef, existing: existingLeadData,
+              message: parsedMsgData, waMessageId: msg?.key?.id,
+              baseLead: { telefono: normNum, nombre: msg.pushName || '', jid, resolvedJid: jidResolved, lidJid, addressingMode, needsJidResolution: !hasReachableTarget },
+              campaignIds: [metaAdAttribution.campaignId, metaAdAttribution.adId, metaAdAttribution.sourceId].filter(Boolean),
+            });
+            if (handled) continue;
+            leadSnap = await leadRef.get(); existingLeadData = leadSnap.exists ? leadSnap.data() : null;
+          }
+
           // Closing owns post-sample conversations, including paused/paid contacts.
           if (closingConversationHandler && existingLeadData?.closing) {
             const msgData = { ...parsedMsgData, sender, timestamp: now() };
@@ -2161,6 +2182,7 @@ export async function connectToWhatsApp() {
           let processSequencesAfterPersist = false;
 
           const baseLead = {
+            activeBusinessUnitId: 'web', sharedBusinessUnitId: 'web', activeBusinessUnitChannelId: 'shared', businessUnitIds: [...new Set([...(existingLeadData?.businessUnitIds || []), 'web'])],
             telefono: normNum,
             nombre: msg.pushName || '',
             jid,
@@ -2892,6 +2914,7 @@ export async function sendMessageToLead(phoneOrJid, messageContent, options = {}
   assertConnectedWhatsAppSock();
 
   const { leadId, targetJid, num, leadData, provisionalLeadId, leadRef } = await resolveLeadAndTarget(phoneOrJid);
+  assertBusinessUnitSender(leadData);
 
   if (!targetJid) throw new Error('No se pudo resolver JID de destino');
 
@@ -3032,6 +3055,7 @@ export async function sendImageToLead(phoneOrJid, imageUrl, caption = '') {
   assertConnectedWhatsAppSock();
 
   const { leadId, targetJid, num, leadData, provisionalLeadId, leadRef } = await resolveLeadAndTarget(phoneOrJid);
+  assertBusinessUnitSender(leadData);
   if (!targetJid) throw new Error('No se pudo resolver JID de destino');
 
   const sent = await sendWhatsAppMessage(
@@ -3169,6 +3193,7 @@ export async function sendMediaUrlToLead(phoneOrJid, {
   assertConnectedWhatsAppSock();
 
   const { leadId, targetJid, num, leadData, provisionalLeadId, leadRef } = await resolveLeadAndTarget(phoneOrJid);
+  assertBusinessUnitSender(leadData);
   if (!targetJid) throw new Error('No se pudo resolver JID de destino');
 
   const inferNameFromUrl = (rawUrl = '') => {
@@ -3306,6 +3331,7 @@ export async function sendAudioUrlToLead(phoneOrJid, audioUrl, {
   assertConnectedWhatsAppSock();
 
   const { leadId, targetJid, num, leadData, provisionalLeadId, leadRef } = await resolveLeadAndTarget(phoneOrJid);
+  assertBusinessUnitSender(leadData);
   if (!targetJid) throw new Error('No se pudo resolver JID de destino');
 
   const sent = await sendAudioMessage(targetJid, { url: safeUrl }, {

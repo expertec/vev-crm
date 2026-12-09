@@ -74,6 +74,9 @@ test('comprueba tareas, recordatorios, negocios y pagos relacionados antes de ar
     ['tasks/t', { leadId: 'old', status: 'pendiente' }], ['tasks/t', { leadPhone: '528112345678', status: 'pendiente' }],
     ['PlanDepositRequests/p', { leadId: 'old', status: 'pending' }], ['Negocios/b', { leadId: 'old', status: 'Activo' }],
     ['Negocios/b', { leadId: 'old', aiSampleJob: { state: 'queued' } }], ['sequenceQueue/q', { leadId: 'old', status: 'pending', jobType: 'reminder' }],
+    ['BusinessUnitOpportunities/v', { leadId: 'old', unitId: 'venbo', stage: 'won' }],
+    ['BusinessUnitOpportunities/v', { leadId: 'old', unitId: 'venbo', stage: 'demo' }],
+    ['BusinessUnitJobs/v', { leadId: 'old', unitId: 'venbo', kind: 'followup' }],
   ]) {
     const h = setup({ 'leads/old': oldLead(), [path]: data });
     assert.equal((await h.service.preview({}, admin)).candidates.length, 0, path);

@@ -1,3 +1,4 @@
+import { sharedUnitId } from './businessUnits.js';
 import crypto from 'node:crypto';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc.js';
@@ -389,6 +390,7 @@ function hasActiveSequences(lead = {}) {
 }
 
 function hasHardStop(lead = {}) {
+  if (sharedUnitId(lead) !== 'web' || lead.communicationOptOut) return true;
   if (lead?.sampleAgent?.enabled === true) return true;
   if (lead?.stopSequences === true || lead?.seqPaused === true) return true;
   const status = safeStatus(lead?.estado || '');

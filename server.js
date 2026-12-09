@@ -1,6 +1,11 @@
 // server.js - COMPLETO CON SISTEMA DE PIN + STRIPE WEBHOOK FIX
 import express from 'express';
-import { asAdvisorMessage } from './services/hybridConversation.js';
+import { createBusinessUnitStore, unitSessionId } from './services/businessUnits.js';
+import { createBusinessUnitAgent } from './services/businessUnitAgent.js';
+import { createBusinessUnitChannels } from './services/businessUnitChannels.js';
+import { registerBusinessUnitRoutes } from './routes/businessUnitRoutes.js';
+import { downloadMediaMessage } from 'baileys';
+import { asAdvisorMessage, asBusinessUnitMessage } from './services/hybridConversation.js';
 import cors from 'cors';
 import bodyParser from 'body-parser';
 import dotenv from 'dotenv';
@@ -73,7 +78,7 @@ import {
   refreshLeadProfilePicture,
   refreshLeadProfilePicturesBatch,
   setWhatsappLeadConversionTracker,
-  setSampleConversationHandler, setClosingConversationHandler,
+  setSampleConversationHandler, setClosingConversationHandler, setBusinessUnitHandler,
 } from './whatsappService.js';
 
 // ================ SUSCRIPCIONES STRIPE ================
@@ -163,6 +168,7 @@ import {
 } from './clientePortalAuthRoutes.js';
 import {
   restoreAllSessions as restoreWhatsAppSessions,
+  connectSession as connectUnitSession, getSessionState as getUnitSessionState, logoutSession as logoutUnitSession, sendText as sendUnitSessionText, sendMedia as sendUnitSessionMedia,
   setInboundHandler as setWhatsAppInboundHandler,
 } from './whatsappSessionManager.js';
 import { createMasmenuAuthOtpHandler } from './services/masmenuAuthOtp.mjs';
@@ -5567,6 +5573,48 @@ const sampleConversationAgent = createSampleConversationAgent({
   sendFlowAudio: createSampleFlowAudioSender({ db, bucket: admin.storage().bucket(), sendAudio: sendAudioUrlToLead }),
   loadAudioOptions: () => loadSampleFlowAudioOptions(db),
 });
+const businessUnitStore = createBusinessUnitStore({ db });
+let businessUnitChannels;
+const businessUnitAgent = createBusinessUnitAgent({ db, store: businessUnitStore,
+  send: input => businessUnitChannels.send(input), sendMedia: input => businessUnitChannels.sendMedia(input), transcribe: createSampleAudioTranscriber({ bucket: admin.storage().bucket() }) });
+businessUnitChannels = createBusinessUnitChannels({ db, store: businessUnitStore, agent: businessUnitAgent,
+  sharedSend: sendMessageToLead,
+  sessionSend: (id, target, text) => {
+    if (!getUnitSessionState(id).connected) throw Object.assign(Error('El WhatsApp de la unidad no está conectado.'), { code: 'WA_NOT_CONNECTED' });
+    return sendUnitSessionText(id, target, text);
+  },
+  sessionMediaSend: (id, target, media) => {
+    if (!getUnitSessionState(id).connected) throw Object.assign(Error('El WhatsApp de la unidad no está conectado.'), { code: 'WA_NOT_CONNECTED' });
+    return sendUnitSessionMedia(id, target, media);
+  },
+  sharedMediaSend: (leadId, media) => media.mediaType === 'audio' ? sendAudioUrlToLead(leadId, media.mediaUrl, { ptt: media.ptt !== false, forwarded: false }) : sendMediaUrlToLead(leadId, media),
+  persistShared: ({ leadId, unitId, text }) => asBusinessUnitMessage({ businessUnitId: unitId, channelId: 'shared', routing: true }, () => sendMessageToLead(leadId, text)),
+  downloadMedia: async (raw, unitId, parsed) => {
+    const media = raw.message?.imageMessage || raw.message?.audioMessage || raw.message?.videoMessage || raw.message?.documentMessage;
+    if (Number(media?.fileLength || 0) > 20 * 1024 * 1024) return '';
+    const data = await downloadMediaMessage(raw, 'buffer', {});
+    if (data.length > 20 * 1024 * 1024) return '';
+    const file = admin.storage().bucket().file(`crm-unit-media/${unitId}/${randomUUID()}`);
+    await file.save(data, { resumable: false, contentType: parsed.mimetype || 'application/octet-stream' });
+    return (await file.getSignedUrl({ action: 'read', expires: Date.now() + 365 * 86400000 }))[0];
+  },
+});
+setBusinessUnitHandler(businessUnitChannels);
+async function maybeSendBusinessUnitMedia(req, leadId, media) {
+  if (!leadId) return null;
+  const ref = db.collection('leads').doc(String(leadId)), lead = (await ref.get()).data();
+  if (!lead?.activeBusinessUnitId || lead.activeBusinessUnitId === 'web') return null;
+  const user = await readAiSampleUser(req, { admin, db });
+  if (!canGenerateAiSample(user, lead)) throw Object.assign(Error('No tienes acceso a este contacto.'), { status: user ? 403 : 401 });
+  if (lead.archived || lead.archivedAt || lead.isArchived) throw Error('Restaura el contacto antes de enviar.');
+  const unit = await businessUnitStore.get(lead.activeBusinessUnitId, { fresh: true });
+  if (!unit) throw Error('Unidad no encontrada.');
+  await businessUnitAgent.manualMedia({ leadRef: ref, unit, media, userId: user.uid });
+  return { success: true, businessUnitId: unit.id };
+}
+
+registerBusinessUnitRoutes(app, { db, store: businessUnitStore, agent: businessUnitAgent, readUser: req => readAiSampleUser(req, { admin, db }),
+  sessions: { state: getUnitSessionState, connect: connectUnitSession, disconnect: logoutUnitSession } });
 const sampleReactivation = registerSampleReactivationRoutes(app, { db, onWelcomeSent: welcomeRecovery.enroll, extract: extractSampleBrief, generate: queueConversationSample, loadAudioOptions: () => loadSampleFlowAudioOptions(db), sendFlowAudio: createSampleFlowAudioSender({ db, bucket: admin.storage().bucket(), sendAudio: sendAudioUrlToLead }), readUser: (req) => readAiSampleUser(req, { admin, db }), transcribe: createSampleAudioTranscriber({ bucket: admin.storage().bucket() }), send: sendMessageToLead, cancelSequences: (leadId) => cancelAllSequences(leadId) });
 setSampleConversationHandler(sampleConversationAgent.receive);
 registerSampleAgentAudioRoutes(app, { db, bucket: admin.storage().bucket(), readUser: (req) => readAiSampleUser(req, { admin, db }) });
@@ -7244,8 +7292,19 @@ app.post('/api/whatsapp/send-message', async (req, res) => {
 
   try {
     const leadDoc = await db.collection('leads').doc(leadId).get();
+    const unitId = leadDoc.data()?.activeBusinessUnitId;
+    if (req.body.businessUnitId && req.body.businessUnitId !== (unitId || 'web')) return res.status(409).json({ error: 'La unidad de la conversación cambió. Revisa el chat antes de enviar.' });
+    if (unitId && unitId !== 'web') {
+      const user = await readAiSampleUser(req, { admin, db });
+      if (!canGenerateAiSample(user, leadDoc.data())) return res.status(user ? 403 : 401).json({ error: 'No tienes acceso a este contacto.' });
+      const unit = await businessUnitStore.get(unitId, { fresh: true });
+      if (!unit) return res.status(409).json({ error: 'La unidad seleccionada ya no existe.' });
+      await businessUnitAgent.manualSend({ leadRef: leadDoc.ref, unit, message, userId: user.uid });
+      return res.json({ success: true, businessUnitId: unitId });
+    }
+
     if (leadDoc.exists) {
-      const unsafeTargetError = getUnsafeLeadTargetError(String(leadId), leadDoc.data() || {});
+      const unsafeTargetError = leadDoc.data()?.activeBusinessUnitChannelId === 'dedicated' ? '' : getUnsafeLeadTargetError(String(leadId), leadDoc.data() || {});
       if (unsafeTargetError) {
         return res.status(409).json({ error: unsafeTargetError });
       }
@@ -7755,9 +7814,11 @@ app.post('/api/whatsapp/send-image', async (req, res) => {
   }
 
   try {
+    const unitResult = await maybeSendBusinessUnitMedia(req, leadId, { mediaType: 'image', mediaUrl: imageUrl, caption });
+    if (unitResult) return res.json(unitResult);
     const leadDoc = await db.collection('leads').doc(String(leadId)).get();
     if (leadDoc.exists) {
-      const unsafeTargetError = getUnsafeLeadTargetError(String(leadId), leadDoc.data() || {});
+      const unsafeTargetError = leadDoc.data()?.activeBusinessUnitChannelId === 'dedicated' ? '' : getUnsafeLeadTargetError(String(leadId), leadDoc.data() || {});
       if (unsafeTargetError) {
         return res.status(409).json({ error: unsafeTargetError });
       }
@@ -7773,7 +7834,7 @@ app.post('/api/whatsapp/send-image', async (req, res) => {
     return res.json(result);
   } catch (error) {
     console.error('Error enviando imagen por WhatsApp:', error);
-    return res.status(500).json({ error: error.message });
+    return res.status(error.status || 500).json({ error: error.message });
   }
 });
 
@@ -7804,6 +7865,8 @@ app.post('/api/whatsapp/send-media-url', async (req, res) => {
   }
 
   try {
+    const unitResult = await maybeSendBusinessUnitMedia(req, leadId, { mediaType: safeMediaType, mediaUrl: safeMediaUrl, caption, fileName, mimeType });
+    if (unitResult) return res.json(unitResult);
     const leadDoc = await db.collection('leads').doc(safeLeadId).get();
     if (leadDoc.exists) {
       const unsafeTargetError = getUnsafeLeadTargetError(safeLeadId, leadDoc.data() || {});
@@ -7836,7 +7899,7 @@ app.post('/api/whatsapp/send-media-url', async (req, res) => {
       message: error?.message || String(error),
       stack: error?.stack || null,
     });
-    return res.status(500).json({ error: error?.message || String(error) });
+    return res.status(error.status || 500).json({ error: error?.message || String(error) });
   }
 });
 
@@ -7854,9 +7917,11 @@ app.post('/api/whatsapp/send-audio-url', async (req, res) => {
   }
 
   try {
+    const unitResult = await maybeSendBusinessUnitMedia(req, leadId, { mediaType: 'audio', mediaUrl: audioUrl, ptt });
+    if (unitResult) return res.json(unitResult);
     const leadDoc = await db.collection('leads').doc(String(leadId)).get();
     if (leadDoc.exists) {
-      const unsafeTargetError = getUnsafeLeadTargetError(String(leadId), leadDoc.data() || {});
+      const unsafeTargetError = leadDoc.data()?.activeBusinessUnitChannelId === 'dedicated' ? '' : getUnsafeLeadTargetError(String(leadId), leadDoc.data() || {});
       if (unsafeTargetError) {
         return res.status(409).json({ error: unsafeTargetError });
       }
@@ -7884,7 +7949,7 @@ app.post('/api/whatsapp/send-audio-url', async (req, res) => {
     return res.json({ success: true, result });
   } catch (error) {
     console.error('Error reenviando audio por URL:', error);
-    return res.status(500).json({ error: error.message });
+    return res.status(error.status || 500).json({ error: error.message });
   }
 });
 
@@ -8057,7 +8122,16 @@ app.post(
       return ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase());
     };
 
-    if (leadId) await pauseSalesAutomation(db.collection('leads').doc(String(leadId)));
+    if (leadId) {
+      const unitLead = (await db.collection('leads').doc(String(leadId)).get()).data();
+      if (unitLead?.activeBusinessUnitId && unitLead.activeBusinessUnitId !== 'web') {
+        const user = await readAiSampleUser(req, { admin, db });
+        if (!canGenerateAiSample(user, unitLead)) {
+          try { fs.unlinkSync(uploadPath); } catch {}
+          return res.status(user ? 403 : 401).json({ error: 'No tienes acceso a este contacto.' });
+        }
+      } else await pauseSalesAutomation(db.collection('leads').doc(String(leadId)));
+    }
     let target = phone;
     const isPttExplicit = ptt !== undefined && ptt !== null && ptt !== '';
     const shouldPtt = parseBool(ptt, true);
@@ -8067,7 +8141,7 @@ app.post(
       if (leadId) {
         const leadDoc = await db.collection('leads').doc(String(leadId)).get();
         if (leadDoc.exists) {
-          const unsafeTargetError = getUnsafeLeadTargetError(String(leadId), leadDoc.data() || {});
+          const unsafeTargetError = leadDoc.data()?.activeBusinessUnitChannelId === 'dedicated' ? '' : getUnsafeLeadTargetError(String(leadId), leadDoc.data() || {});
           if (unsafeTargetError) {
             return res
               .status(409)
@@ -8124,11 +8198,19 @@ app.post(
         mimetype: sourceMime,
         bytes: sourceSizeBytes,
       });
+      const unitLead = leadId ? (await db.collection('leads').doc(String(leadId)).get()).data() : null;
+      if (unitLead?.activeBusinessUnitId && unitLead.activeBusinessUnitId !== 'web') {
+        const file = admin.storage().bucket().file(`crm-unit-media/${unitLead.activeBusinessUnitId}/${randomUUID()}.ogg`);
+        await file.save(fs.readFileSync(sourcePath), { resumable: false, contentType: sourceMime });
+        const mediaUrl = (await file.getSignedUrl({ action: 'read', expires: Date.now() + 365 * 86400000 }))[0];
+        await maybeSendBusinessUnitMedia(req, leadId, { mediaType: 'audio', mediaUrl, ptt: finalPtt, mimeType: sourceMime });
+      } else {
       await asAdvisorMessage(() => sendAudioMessage(target, sourcePath, {
         ptt: finalPtt,
         forwarded: shouldForward,
         mimetype: sourceMime,
       }));
+      }
       const safeSalesBrainEventId = String(salesBrainEventId || '').trim();
       if (leadId && safeSalesBrainEventId) {
         await recordSellerFeedback({
@@ -8318,9 +8400,18 @@ app.post('/api/whatsapp/reminders', async (req, res) => {
     }
 
     const leadData = leadSnap.data() || {};
-    const unsafeTargetError = getUnsafeLeadTargetError(finalLeadId, leadData);
+    const unsafeTargetError = leadData.activeBusinessUnitChannelId === 'dedicated' ? '' : getUnsafeLeadTargetError(finalLeadId, leadData);
     if (unsafeTargetError) {
       return res.status(409).json({ error: unsafeTargetError });
+    }
+
+    if (leadData.activeBusinessUnitId && leadData.activeBusinessUnitId !== 'web') {
+      const user = await readAiSampleUser(req, { admin, db });
+      if (!canGenerateAiSample(user, leadData)) return res.status(user ? 403 : 401).json({ error: 'No tienes acceso a este contacto.' });
+      const unit = await businessUnitStore.get(leadData.activeBusinessUnitId, { fresh: true });
+      if (!unit) return res.status(409).json({ error: 'Unidad no encontrada.' });
+      const reminder = await businessUnitAgent.scheduleManual({ leadRef, unit, message: reminderMessage, sendAt: sendAtDate, userId: user.uid });
+      return res.status(201).json({ success: true, reminder });
     }
 
     const createdAt = new Date();
@@ -8480,6 +8571,12 @@ app.delete('/api/whatsapp/reminders/:reminderId', async (req, res) => {
       return res.status(403).json({ error: 'El recordatorio no pertenece al lead indicado.' });
     }
 
+    if (data.source === 'business-unit') {
+      const user = await readAiSampleUser(req, { admin, db });
+      const targetLead = (await db.collection('leads').doc(jobLeadId).get()).data();
+      if (!canGenerateAiSample(user, targetLead || {})) return res.status(user ? 403 : 401).json({ error: 'No tienes acceso a este contacto.' });
+    }
+
     const currentStatus = String(data.status || '').toLowerCase();
     if (currentStatus !== 'pending') {
       return res.status(409).json({ error: `No se puede cancelar recordatorio en estado ${currentStatus || 'desconocido'}.` });
@@ -8489,15 +8586,25 @@ app.delete('/api/whatsapp/reminders/:reminderId', async (req, res) => {
       const leadRef = db.collection('leads').doc(jobLeadId);
       const currentJob = (await tx.get(ref)).data();
       const lead = (await tx.get(leadRef)).data();
-      if (currentJob?.status !== 'pending') throw Error('El recordatorio ya cambió de estado.');
+      const oppRef = data.source === 'business-unit' && /^[a-f0-9]{64}$/.test(data.opportunityId || '') ? db.collection('BusinessUnitOpportunities').doc(data.opportunityId) : null;
+      const opp = oppRef ? (await tx.get(oppRef)).data() : null;
+      const unitJobRef = oppRef ? db.collection('BusinessUnitJobs').doc(oppRef.id) : null;
+      const unitJob = unitJobRef ? (await tx.get(unitJobRef)).data() : null;
+      if (unitJob?.sending && opp?.reminderId === reminderId) throw Object.assign(Error('El recordatorio ya se está enviando.'), { status: 409 });
+
+      if (currentJob?.status !== 'pending') throw Object.assign(Error('El recordatorio ya cambió de estado.'), { status: 409 });
       tx.update(ref, { status: 'canceled', processedAt: Timestamp.now(), error: 'Cancelado manualmente' });
+      if (opp?.reminderId === reminderId) {
+        tx.update(oppRef, { reminderId: '', nextAt: null, revision: (opp.revision || 0) + 1 });
+        if (unitJob?.kind === 'reminder') tx.delete(unitJobRef);
+      }
       if (lead?.agentReminder?.id === reminderId) tx.update(leadRef, { 'agentReminder.status': 'canceled', 'agentReminder.awaitingDate': false });
     });
 
     return res.json({ success: true, canceled: true, reminderId, leadId: jobLeadId });
   } catch (error) {
     console.error('[whatsapp/reminders:cancel] Error:', error);
-    return res.status(500).json({ error: error.message || String(error) });
+    return res.status(error.status || 500).json({ error: error.message || String(error) });
   }
 });
 
@@ -10460,7 +10567,9 @@ app.listen(port, () => {
   );
   // WhatsApp CRM multi-tenant: conecta el pipeline de inbound (leads por negocio)
   // y restaura las sesiones por negocio guardadas en disco.
-  setWhatsAppInboundHandler(handleWhatsAppInbound);
+  setWhatsAppInboundHandler(async (sessionId, payload) => {
+    if (!await businessUnitChannels.dedicated(sessionId, payload)) await handleWhatsAppInbound(sessionId, payload);
+  });
   restoreWhatsAppSessions().catch((err) =>
     console.error('Error restaurando sesiones WhatsApp multi-tenant:', err)
   );
@@ -10479,6 +10588,7 @@ cron.schedule('*/30 * * * * *', () => {
 
 cron.schedule('* * * * *', () => {
   metaSampleSentTracker.retryPending().catch(err => console.warn('[meta-capi/sample-sent] reintentos:', err.message));
+  businessUnitChannels.recover().then(() => businessUnitAgent.tick()).catch(err => console.warn('[business-unit-agent]', err.message));
   welcomeRecovery.tick().catch(err => console.warn('[welcome-recovery]', err.message));
   closingAgent.tick().catch(err => console.warn('[closing-agent]', err.message));
   closingFulfillment.tick().catch(err => console.warn('[closing-fulfillment]', err.message));

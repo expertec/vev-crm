@@ -37,10 +37,11 @@ export function reactivationSource(lead, messages) {
 
 export async function readReactivationMessages(leadRef) {
   const snap = await leadRef.collection('messages').orderBy('timestamp', 'desc').limit(80).get();
-  return snap.docs.map((doc) => ({ ...doc.data(), id: doc.id, ref: doc.ref })).reverse().filter((m) => ['lead', 'business'].includes(m.sender));
+  return snap.docs.map((doc) => ({ ...doc.data(), id: doc.id, ref: doc.ref })).reverse().filter((m) => ['lead', 'business'].includes(m.sender) && (!m.businessUnitId || m.businessUnitId === 'web'));
 }
 
 export async function buildReactivationPreview({ lead, messages, transcribe, extract = extractConversationBrief, extractSales = extractWebsiteSalesTurn, resolveLegacyMode = resolveLegacyWebsiteMode }) {
+  messages = messages.filter(m => !m.businessUnitId || m.businessUnitId === 'web');
   if (!messages.some((m) => m.sender === 'lead')) {
     if (!hasUnreadWebsiteCampaign(lead)) throw error('No hay mensajes anteriores del cliente para retomar.', 400);
     if (lead.sampleAgent?.mode === WEBSITE_SALES_MODE || needsWebsiteSalesRouting(lead)) {

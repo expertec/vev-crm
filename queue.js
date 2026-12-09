@@ -1,3 +1,4 @@
+import { sharedUnitId } from './services/businessUnits.js';
 // queue.js
 import { reminderQueueAction, finishConversationReminder } from './services/conversationReminders.js';
 import { db, admin } from './firebaseAdmin.js';
@@ -1072,6 +1073,7 @@ export async function processQueue({ batchSize = 100, shard = null } = {}) {
 
   for (const job of jobs) {
     try {
+      if (job.source === 'business-unit') continue; // Delivered exclusively by the unit agent, using its captured channel.
       const isReminderJob = String(job?.jobType || '').toLowerCase() === 'reminder';
 
       // obtener estado del lead (cacheado)
@@ -1093,6 +1095,11 @@ export async function processQueue({ batchSize = 100, shard = null } = {}) {
       // Archived contacts never execute queued jobs, including old reminders.
       if (lead.archived || lead.isArchived || lead.archivedAt) {
         await job.ref.update({ status: 'canceled', processedAt: FieldValue.serverTimestamp(), error: 'Lead archivado' });
+        continue;
+      }
+
+      if (sharedUnitId(lead) !== 'web' || lead.communicationOptOut) {
+        await job.ref.update({ dueAt: new Date(Date.now() + 86400000) });
         continue;
       }
 

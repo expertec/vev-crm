@@ -2,6 +2,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 
 // Origin follows nested text/media senders without changing their public signatures.
 const outboundOrigin = new AsyncLocalStorage();
+const businessUnitContext = new AsyncLocalStorage();
+export const currentBusinessUnitContext = () => businessUnitContext.getStore();
+export const asBusinessUnitMessage = (context, send) => businessUnitContext.run(context, send);
 export const asAdvisorMessage = (send) => outboundOrigin.run('advisor', send);
 export const currentMessageOrigin = () => outboundOrigin.getStore() || 'automation';
 
@@ -9,8 +12,10 @@ export const HYBRID_CONVERSATION_INSTRUCTIONS = `ATENCIÓN HÍBRIDA: conversatio
 
 // Called in the same transaction as persistence, so stale in-flight turns stop.
 export function advisorRevisionPatch(lead = {}, at = new Date()) {
-  if (!lead.sampleAgent) return {};
+  const unitPatch = lead.activeBusinessUnitId && lead.activeBusinessUnitId !== 'web' ? { businessUnitRevision: Number(lead.businessUnitRevision || 0) + 1 } : {};
+  if (!lead.sampleAgent) return unitPatch;
   return {
+    ...unitPatch,
     'sampleAgent.inboxRevision': Number(lead.sampleAgent.inboxRevision || 0) + 1,
     'sampleAgent.lastAdvisorAt': at,
   };
@@ -34,7 +39,7 @@ export function createConversationMessagePersister({ db, messageDocIdFromWaId })
       const origin = previous.origin || msgData.origin || (msgData.sender === 'business' ? currentMessageOrigin() : 'customer');
       const manual = msgData.sender === 'business' && origin === 'advisor' && !previous.origin;
       const lead = manual ? (await tx.get(leadRef)).data() || {} : {};
-      tx.set(ref, { ...msgData, origin, ...(waMessageId ? { waMessageId: String(waMessageId) } : {}) }, { merge: true });
+      tx.set(ref, { businessUnitId: previous.businessUnitId || businessUnitContext.getStore()?.businessUnitId || 'web', ...businessUnitContext.getStore(), ...msgData, origin, ...(previous.businessUnitId ? { businessUnitId: previous.businessUnitId } : {}), ...(waMessageId ? { waMessageId: String(waMessageId) } : {}) }, { merge: true });
       const patch = manual ? advisorRevisionPatch(lead) : {};
       if (Object.keys(patch).length) tx.update(leadRef, patch);
     });

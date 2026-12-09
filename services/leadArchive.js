@@ -54,6 +54,8 @@ export function inactivityArchiveReason(lead, { now, days = 30, lastInboundAt, m
 
 function activeTask(task) { return task.active !== false && !closed(task.status); }
 function protectedRelated(context, now) {
+  if (context.unitOpportunities?.some(o => ['won', 'demo', 'proposal'].includes(o.stage) || o.inbox?.length)) return 'Cliente u oportunidad activa en otra unidad de negocio';
+  if (context.unitJobs?.length) return 'Seguimiento pendiente de una unidad de negocio';
   if (context.overflow) return 'Historial extenso: requiere revisión individual';
   if (context.tasks.some(activeTask)) return 'Tarea pendiente';
   if (context.deposits.some(d => !['cancelled', 'canceled', 'failed', 'expired'].includes(clean(d.status)))) return 'Pago pendiente o recibido';
@@ -89,7 +91,7 @@ export function createLeadArchiveService({ db, FieldValue, now = Date.now,
     // Older tasks and businesses sometimes use the phone instead of a leadId.
     const phone = String(lead.telefono || '').replace(/\D/g, '');
     const empty = { docs: [] };
-    const [messages, inbox, tasks, deposits, businesses, jobs, direct, phoneTasks, phoneBusinesses, phoneJobs] = await Promise.all([
+    const [messages, inbox, tasks, deposits, businesses, jobs, direct, phoneTasks, phoneBusinesses, phoneJobs, unitOpportunities, unitJobs] = await Promise.all([
       read(ref.collection('messages').orderBy('timestamp', 'desc').limit(80)),
       read(ref.collection('sampleAgentInbox').where('state', '==', 'pending').limit(101)),
       read(query('tasks', 'leadId', ref.id)),
@@ -100,12 +102,16 @@ export function createLeadArchiveService({ db, FieldValue, now = Date.now,
       phone ? read(query('tasks', 'leadPhone', phone)) : empty,
       phone ? read(query('Negocios', 'leadPhone', phone)) : empty,
       phone ? read(query('sequenceQueue', 'phone', phone)) : empty,
+      read(query('BusinessUnitOpportunities', 'leadId', ref.id)),
+      read(query('BusinessUnitJobs', 'leadId', ref.id)),
     ]);
-    const snapshots = [tasks, deposits, businesses, jobs, phoneTasks, phoneBusinesses, phoneJobs, inbox];
+    const snapshots = [tasks, deposits, businesses, jobs, phoneTasks, phoneBusinesses, phoneJobs, inbox, unitOpportunities, unitJobs];
     const dedupe = items => [...new Map(items.map(d => [d.ref.path, d])).values()];
     return {
       lastInboundAt: Math.max(0, ...messages.docs.filter(doc => doc.data().sender === 'lead').map(doc => archiveMillis(doc.data().timestamp))),
       inboxDocs: inbox.docs,
+      unitOpportunities: unitOpportunities.docs.map(d => d.data()),
+      unitJobs: unitJobs.docs.map(d => d.data()),
       tasks: dedupe([...tasks.docs, ...phoneTasks.docs]).map(d => d.data()),
       deposits: deposits.docs.map(d => d.data()),
       businesses: dedupe([...businesses.docs, ...phoneBusinesses.docs, ...(direct?.exists ? [direct] : [])]).map(d => d.data()),

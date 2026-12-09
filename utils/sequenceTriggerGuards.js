@@ -1,3 +1,4 @@
+import { sharedUnitId } from '../services/businessUnits.js';
 const SOCIAL_SEQUENCE_TRIGGERS = new Set([
   'planredes',
   'planredes990',
@@ -107,6 +108,8 @@ function hasSocialSalesBrainContext(leadData = {}) {
 }
 
 export function shouldBlockSequenceByLeadContext(leadData = {}, nextTrigger = '') {
+  if (sharedUnitId(leadData) !== 'web') return { blocked: true, reason: 'other_business_unit' };
+  if (leadData.communicationOptOut) return { blocked: true, reason: 'communication_opt_out' };
   if (leadData.archived || leadData.isArchived || leadData.archivedAt) return { blocked: true, reason: 'lead_archived' };
   if (leadData.sampleAgent?.enabled === true) return { blocked: true, reason: 'sample_conversation_agent' };
   if (nextTrigger === 'Web_SampleNotOpened' && (leadData.sampleProposalCycle?.id ? leadData.sampleProposalCycle.openedAt : leadData.linkOpenedAt)) return { blocked: true, reason: 'sample_already_opened' };

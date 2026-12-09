@@ -1,3 +1,4 @@
+import { sharedUnitId } from './businessUnits.js';
 import { interpretConversationReminder, saveConversationReminder } from './conversationReminders.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { HYBRID_CONVERSATION_INSTRUCTIONS, hasUntranscribedAdvisorReply } from './hybridConversation.js';
@@ -180,7 +181,7 @@ export async function extractConversationBrief({ brief = {}, images = [], histor
 }
 
 export function agentCanReply(lead = {}) {
-  return lead.sampleAgent?.enabled === true && !lead.archived && !lead.archivedAt && !lead.isArchived
+  return sharedUnitId(lead) === 'web' && !lead.communicationOptOut && lead.sampleAgent?.enabled === true && !lead.archived && !lead.archivedAt && !lead.isArchived
     && !lead.humanControl && !lead.salesBrainHumanControl && !lead.stopSequences
     && !['compro', 'cliente', 'no interesado'].includes(clean(lead.estado).toLowerCase());
 }
@@ -192,6 +193,7 @@ export function createSampleConversationContextLoader({ transcribe }) {
     const recentAudios = new Set(snapshot.docs.filter((doc) => { const m = doc.data(); return m.sender === 'business' && !m.transcription && !m.content && ['audio', 'audio_ptt', 'ptt'].includes(m.mediaType); }).slice(0, 3).map((doc) => doc.id));
     for (const doc of snapshot.docs.slice().reverse()) {
       const message = doc.data();
+      if (message.businessUnitId && message.businessUnitId !== 'web') continue;
       if (!['lead', 'business'].includes(message.sender)) continue;
       let text = message.transcription?.text || message.transcription || message.content || '';
       if (message.sender === 'business' && !text && ['audio', 'audio_ptt', 'ptt'].includes(message.mediaType) && recentAudios.has(doc.id) && transcribe) {

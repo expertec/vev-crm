@@ -1,3 +1,4 @@
+import { sharedUnitId } from './businessUnits.js';
 import { interpretConversationReminder, saveConversationReminder, reminderHoldUntil } from './conversationReminders.js';
 import { randomUUID } from 'node:crypto';
 import { requestSampleOpenAI, DEFAULT_SAMPLE_MODEL } from './aiSampleGenerator.js';
@@ -63,7 +64,7 @@ export function createClosingAgent({ db, store, bucket, send, sendImage, sendAud
   const statePatch = (ref, patch) => ref.update(Object.fromEntries(Object.entries({ ...patch, updatedAt: new Date() }).map(([k, v]) => [`closing.${k}`, v])));
   const pause = async (ref, state = 'paused') => { const lead = (await ref.get()).data(); if (!lead?.closing) return; await statePatch(ref, { state, revision: (lead.closing.revision || 0) + 1 }); await jobs.doc(ref.id).delete(); };
   const conversationSeed = async ref => {
-    const messages = await loadRecent(ref);
+    const messages = (await loadRecent(ref)).filter(m => !m.businessUnitId || m.businessUnitId === 'web');
     const last = messages.at(-1);
     return { history: messages.slice(0, last?.sender === 'lead' ? -1 : undefined).map(m => ({ role: m.sender === 'lead' ? 'customer' : 'assistant', text: clean(m.content, 1500) || '[archivo sin texto]' })), inbox: last?.sender === 'lead' ? [{ id: last.id, text: clean(last.content, 3000), mediaType: last.mediaType || '', mediaUrl: clean(last.mediaUrl, 2000) }] : [] };
   };
@@ -125,6 +126,7 @@ export function createClosingAgent({ db, store, bucket, send, sendImage, sendAud
         const acquired = await db.runTransaction(async tx => {
           const job = (await tx.get(item.ref)).data(), lead = (await tx.get(ref)).data();
           if (!job || ms(job.leaseUntil) > now()) return null;
+          if (lead && (sharedUnitId(lead) !== 'web' || lead.communicationOptOut)) { tx.update(item.ref, { nextAt: new Date(now() + 86400000) }); return null; }
           if (!lead?.closing || lead.closing.state !== 'active' || closingPurchaseRecorded(lead) || lead.stopSequences === true) { if (lead?.closing && closingPurchaseRecorded(lead)) tx.update(ref, { 'closing.state': 'paid', 'closing.updatedAt': new Date() }); tx.delete(item.ref); return null; }
           const hold = !lead.closing.inbox?.length && reminderHoldUntil(lead, now());
           if (hold) { tx.update(item.ref, { nextAt: new Date(+hold + 3600000) }); return null; }
@@ -133,7 +135,7 @@ export function createClosingAgent({ db, store, bucket, send, sendImage, sendAud
         });
         if (!acquired) continue;
         const c = acquired.closing, revision = c.revision || 0;
-        const current = async () => { const [l, j] = await Promise.all([ref.get(), item.ref.get()]); return (await store.get()).enabled && l.data()?.closing?.state === 'active' && l.data()?.closing?.revision === revision && !closingPurchaseRecorded(l.data()) && j.data()?.owner === owner; };
+        const current = async () => { const [l, j] = await Promise.all([ref.get(), item.ref.get()]); return (await store.get()).enabled && sharedUnitId(l.data() || {}) === 'web' && !l.data()?.communicationOptOut && l.data()?.closing?.state === 'active' && l.data()?.closing?.revision === revision && !closingPurchaseRecorded(l.data()) && j.data()?.owner === owner; };
         const deliver = async fn => {
           if (!await current()) throw Error('La conversación cambió antes del envío.');
           await item.ref.update({ sending: true, leaseUntil: new Date(now() + 180000) });
