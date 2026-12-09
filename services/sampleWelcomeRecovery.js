@@ -15,6 +15,7 @@ const messages = [
 export function eligibleWelcomeRecovery(lead) {
   const a = lead?.sampleAgent;
   return agentCanReply(lead) && ['collecting', 'awaiting_confirmation'].includes(a.status)
+    && lead.agentReminder?.status !== 'pending' && !lead.agentReminder?.awaitingDate
     && !(a.mode === WEBSITE_SALES_MODE ? a.sales?.contactName || a.sales?.activity || a.sales?.basicExamplesSent : a.brief?.companyName || a.brief?.activity) && !a.confirmationHash
     && !lead.closing && lead.estado !== 'compro' && lead.planDeposit?.status !== 'paid'
     && !lead.stopSequences && !lead.queue?.claimedBy && lead.queue?.status !== 'claimed'

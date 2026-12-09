@@ -1,4 +1,5 @@
 // queue.js
+import { reminderQueueAction, finishConversationReminder } from './services/conversationReminders.js';
 import { db, admin } from './firebaseAdmin.js';
 import {
   sendClipMessage,
@@ -1138,6 +1139,18 @@ export async function processQueue({ batchSize = 100, shard = null } = {}) {
         }
       }
 
+      if (job.source === 'agent-reminder') lead = await _getLead(job.leadId) || {};
+      const reminderAction = reminderQueueAction(lead, job);
+      if (reminderAction.cancel) {
+        await job.ref.update({ status: 'canceled', processedAt: FieldValue.serverTimestamp() });
+        await finishConversationReminder({ db, leadId: job.leadId, reminderId: job.id, status: 'canceled' });
+        continue;
+      }
+      if (reminderAction.holdUntil) {
+        await job.ref.update({ dueAt: reminderAction.holdUntil });
+        continue;
+      }
+
       // entrega normal
       await deliverPayload(job.leadId, job.payload);
 
@@ -1145,6 +1158,7 @@ export async function processQueue({ batchSize = 100, shard = null } = {}) {
         status: 'sent',
         processedAt: FieldValue.serverTimestamp()
       });
+      if (job.source === 'agent-reminder') await finishConversationReminder({ db, leadId: job.leadId, reminderId: job.id, status: 'sent' });
 
       const leadPatch = {
         lastMessageAt: FieldValue.serverTimestamp(),

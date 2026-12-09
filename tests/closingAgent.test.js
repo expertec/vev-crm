@@ -4,15 +4,39 @@ import { sanitizeClosingConfig, nextClosingTime, offerPlanId } from '../services
 import { createClosingAgent, closingReply, closingOfferDeadline, conversationalClosingReply, interpretClosing } from '../services/closingAgent.js';
 import { createClosingFulfillment, addPlanYears } from '../services/closingFulfillment.js';
 import { closingDb } from './helpers/closingDb.js';
+import { normalizeReminderDecision } from '../services/conversationReminders.js';
 const offer = { id: 'year', enabled: true, name: 'Emprendedor', totalCents: 99000, depositCents: 49500, plan: 'basic', years: 1, terms: 'Página y WhatsApp', domain: '.com', renewal: '$990 anuales', delivery: '24 horas desde el anticipo', balanceDue: 'a la entrega' };
 const config = () => sanitizeClosingConfig({ enabled: true, defaultOfferId: 'year', startHour: 0, endHour: 24, firstDelayMinutes: 15, followupHours: [24, 48], offers: [offer] });
 function fixture(overrides = {}) {
   const h=closingDb({ 'leads/a': { nombre:'Ana Lopez', telefono:'528112345678', sampleAgent: { enabled:true }, email:'ana@example.com' } });
   let clock=Date.parse('2026-10-31T16:00:00Z'), cfg=config();
   const sends=[],payments=[],assets=[];
-  const agent=createClosingAgent({ db:h.db, store:{ get:async()=>cfg }, bucket:{file:path=>({getSignedUrl:async()=>['https://storage.example/'+path]})}, send:async(...args)=>sends.push(args), sendImage:async(...args)=>assets.push(args), sendAudio:async(...args)=>assets.push(args), cancelSequences:async()=>{}, preparePayment:async(id,body)=>{payments.push(body);return {requestId:'pay'};}, sendPayment:async(...args)=>sends.push(args), now:()=>clock, loadRecent:async()=>[], interpret:async()=>({action:'payment',method:'card',email:'',customerName:'',resumeAt:''}), ...overrides });
+  const agent=createClosingAgent({ db:h.db, interpretReminder:async()=>null, store:{ get:async()=>cfg }, bucket:{file:path=>({getSignedUrl:async()=>['https://storage.example/'+path]})}, send:async(...args)=>sends.push(args), sendImage:async(...args)=>assets.push(args), sendAudio:async(...args)=>assets.push(args), cancelSequences:async()=>{}, preparePayment:async(id,body)=>{payments.push(body);return {requestId:'pay'};}, sendPayment:async(...args)=>sends.push(args), now:()=>clock, loadRecent:async()=>[], interpret:async()=>({action:'payment',method:'card',email:'',customerName:'',resumeAt:''}), ...overrides });
   return {...h,agent,sends,payments,assets,ref:h.db.collection('leads').doc('a'),advance:ms=>{clock+=ms;},setConfig:c=>{cfg=c;}};
 }
+
+test('cierre programa a las 10 y evita otro seguimiento automático; permite reprogramar', async () => {
+ const at = Date.parse('2026-10-31T16:00:00Z');
+ let decision = normalizeReminderDecision({intent:'schedule', date:'2026-11-03', time:''}, {at});
+ const h=fixture({interpretReminder:async()=>decision, interpret:async()=>assert.fail('No debe continuar el cobro')});
+ await h.agent.start(h.ref);
+ await h.agent.receive({leadRef:h.ref,message:{content:'Recuérdame el martes'},messageId:'reminder'});
+ h.advance(9000);await h.agent.tick();
+ const first=h.read('leads/a').agentReminder.id;
+ assert.equal(h.read(`sequenceQueue/${first}`).dueAt.toISOString(),'2026-11-03T16:00:00.000Z');
+ assert.match(h.sends[0][1],/martes.*10:00/);
+ assert.doesNotMatch(h.sends[0][1],/vence|anticipo|Prefieres/);
+ assert.equal(h.read('ClosingJobs/a'),undefined);
+ h.advance(86400000);await h.agent.tick();assert.equal(h.sends.length,1);
+ decision=normalizeReminderDecision({intent:'schedule',date:'2026-11-04',time:'16:00'},{at});
+ await h.agent.receive({leadRef:h.ref,message:{content:'Mejor el miércoles a las 4 de la tarde'},messageId:'reschedule'});
+ h.advance(9000);await h.agent.tick();
+ const second=h.read('leads/a').agentReminder.id;
+ assert.notEqual(first,second);
+ assert.equal(h.read(`sequenceQueue/${first}`).status,'canceled');
+ assert.equal(h.read(`sequenceQueue/${second}`).dueAt.toISOString(),'2026-11-04T22:00:00.000Z');
+ assert.equal(h.payments.length,0);
+});
 
 test('revisión en cierre mantiene interlocutor y registra pendiente sin generar pagos', async () => {
  const h=fixture({interpret:async()=>({action:'handoff',method:'',reply:'Te paso con otro asesor.',email:'',customerName:'',resumeAt:''})});
@@ -108,7 +132,8 @@ test('activación manual rechaza módulo apagado, promociones inválidas, compra
 });
 
 
-test('responde al cliente ocupado y recuerda una sola vez el vencimiento real de mañana', async()=>{
+test('responde al cliente ocupado y recuerda una sola vez el vencimiento real de mañana', async(t)=>{
+ t.mock.method(Date,'now',()=>Date.parse('2026-10-31T16:00:00Z'));
  const h=fixture({loadRecent:async()=>[{id:'busy',sender:'lead',content:'Estoy trabajando ahorita. Ya la revisé, te aviso cuando la cheque bien'}],interpret:async()=>({action:'wait',method:'',customerName:'',email:'',resumeAt:''})});
  h.setConfig(sanitizeClosingConfig({enabled:true,defaultOfferId:'year',startHour:0,endHour:24,offers:[{...offer,endsAt:'2026-11-02T05:59:00Z'}]}));
  await h.agent.start(h.ref);h.advance(9000);await h.agent.tick();

@@ -5,6 +5,46 @@ import { shouldBlockSequenceByLeadContext } from '../utils/sequenceTriggerGuards
 import { isWebsiteCampaignIntro } from '../utils/websiteCampaignContext.js';
 import { WEBSITE_SALES_MODE, WEBSITE_WELCOME, extractWebsiteSalesTurn } from '../services/websiteSalesConversation.js';
 import { createSampleFlowAudioSender, loadSampleFlowAudioOptions } from '../services/sampleAgentAudioLibrary.js';
+import { normalizeReminderDecision } from '../services/conversationReminders.js';
+
+test('ventas y brief agendan antes de confirmar, sin ejemplos, audios ni generación', async () => {
+  for (const mode of [WEBSITE_SALES_MODE, 'sample_brief']) {
+    const at = Date.parse('2026-12-09T18:00:00Z');
+    const reminder = normalizeReminderDecision({ intent: 'schedule', date: '2026-12-15', time: '' }, { at });
+    const s = setup(async () => assert.fail('No debe continuar el cuestionario'), undefined, {
+      now: () => at,
+      extractSales: async () => assert.fail('No debe continuar la venta'),
+      interpretReminder: async () => reminder,
+      send: async (_id, reply) => {
+        const lead = (await s.leadRef.get()).data();
+        const job = s.db.rows.get(`sequenceQueue/${lead.agentReminder.id}`);
+        assert.equal(job.status, 'pending');
+        assert.equal(job.dueAt.toISOString(), '2026-12-15T16:00:00.000Z');
+        assert.equal(reply, reminder.reply);
+        s.replies.push(reply);
+      },
+    });
+    await s.leadRef.update({ 'sampleAgent.mode': mode });
+    await s.receive('Recuérdame el martes', 'remind-1');
+    await s.receive('Recuérdame el martes', 'remind-1');
+    assert.equal(s.replies.length, 1);
+    assert.equal(s.jobs.length, 0);
+    assert.equal((await s.leadRef.get()).data().sampleAgent.enabled, true);
+    assert.deepEqual(s.errors, []);
+  }
+});
+
+test('intervención durante la interpretación impide agendar o confirmar el recordatorio', async () => {
+  const s = setup(async () => assert.fail('No debe extraer brief'), undefined, {
+    interpretReminder: async () => {
+      await s.leadRef.update({ 'sampleAgent.enabled': false });
+      return normalizeReminderDecision({ intent: 'schedule', date: '2099-12-15', time: '' });
+    },
+  });
+  await s.receive('Recuérdame el martes', 'interrupted-reminder');
+  assert.equal(s.replies.length, 0);
+  assert.equal([...s.db.rows.keys()].filter(key => key.startsWith('sequenceQueue/')).length, 0);
+});
 
 test('César retoma una campaña antigua: primero ejemplos, luego invitación y solo después el brief aceptado', async () => {
   let routes = 0, calls = 0;
@@ -602,7 +642,7 @@ function setup(extract, transcribe, options = {}) {
   const leadRef = db.collection('leads').doc('test');
   db.rows.set(leadRef.path, { telefono: '528112345678', sampleAgent: { enabled: true, version: 'v1', status: 'collecting', history: [], images: [], brief: {} } });
   const replies = []; const jobs = []; const errors = [];
-  const agent = createSampleConversationAgent({ db, extract, transcribe, debounceMs: 0, interpretApproval: async () => ({ intent: 'change', reply: '' }), send: async (_id, text) => replies.push(text), generate: async (job) => { jobs.push(job); return { negocioId: 'business' }; }, logger: { warn: (...args) => errors.push(args) }, ...options });
+  const agent = createSampleConversationAgent({ db, extract, transcribe, interpretReminder: async () => null, debounceMs: 0, interpretApproval: async () => ({ intent: 'change', reply: '' }), send: async (_id, text) => replies.push(text), generate: async (job) => { jobs.push(job); return { negocioId: 'business' }; }, logger: { warn: (...args) => errors.push(args) }, ...options });
   const receive = (text, id, extra = {}) => agent.receive({ leadRef, messageId: id, message: { content: text, mediaType: 'text', ...extra } });
   return { db, leadRef, agent, replies, jobs, errors, receive };
 }

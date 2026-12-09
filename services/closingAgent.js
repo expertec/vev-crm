@@ -1,3 +1,4 @@
+import { interpretConversationReminder, saveConversationReminder, reminderHoldUntil } from './conversationReminders.js';
 import { randomUUID } from 'node:crypto';
 import { requestSampleOpenAI, DEFAULT_SAMPLE_MODEL } from './aiSampleGenerator.js';
 import { clean, ms, money, offerAvailable, nextClosingTime, offerPlanId } from './closingConfig.js';
@@ -56,7 +57,7 @@ export function closingReply(action, o, methods) {
   return ({ changes: 'Los cambios se realizan una vez confirmado tu anticipo. Con él comenzamos a trabajar en tu página y activamos tu cuenta. ¿Quieres que te explique cómo continuar?', discount: `El precio y las condiciones son los de la promoción vigente. ${summary}`, google: 'Tu página te da una presencia propia en internet y puede aparecer en Google cuando busquen tu negocio y sus servicios. Puedes compartirla para que tus clientes conozcan lo que ofreces y te contacten para consultar o cotizar.', price: `${summary}\nDominio: ${o.domain}\nRenovación: ${o.renewal}`, scope: `${o.terms}\nDominio: ${o.domain}\nRenovación: ${o.renewal}`, timing: `${o.delivery}\nComenzamos al confirmarse el anticipo.`, approve: `${summary}\n${choose}`, payment: `${summary}\n${choose}`, wait: 'Claro, revísala con calma cuando tengas un momento. Quedo pendiente para ayudarte con cualquier duda.', promise: `De acuerdo. El anticipo es de ${money(o.depositCents)} MXN. ¿En qué horario te queda bien realizarlo?`, stop: 'Entendido, detengo el seguimiento. Gracias por tu tiempo.', handoff: customerReviewReply(), other: '¿Cómo viste tu muestra? Si quieres continuar, puedo explicarte el plan y las opciones de pago.' })[action];
 }
 export function closingPurchaseRecorded(lead) { return lead?.planDeposit?.status === 'paid' || lead?.estado === 'compro' || Boolean(lead?.webSales?.closing?.depositPaidAt || lead?.webSales?.closing?.paidAt); }
-export function createClosingAgent({ db, store, bucket, send, sendImage, sendAudio, preparePayment, sendPayment, cancelSequences, transcribe, interpret = interpretClosing, now = Date.now, loadRecent = async ref => { const snap = await ref.collection('messages').orderBy('timestamp', 'desc').limit(8).get(); return snap.docs.map(d => ({ id: d.id, ...d.data() })).reverse(); } }) {
+export function createClosingAgent({ db, store, bucket, send, sendImage, sendAudio, preparePayment, sendPayment, cancelSequences, transcribe, interpretReminder = interpretConversationReminder, interpret = interpretClosing, now = Date.now, loadRecent = async ref => { const snap = await ref.collection('messages').orderBy('timestamp', 'desc').limit(8).get(); return snap.docs.map(d => ({ id: d.id, ...d.data() })).reverse(); } }) {
   const jobs = db.collection('ClosingJobs');
   const sending = new Set();
   const statePatch = (ref, patch) => ref.update(Object.fromEntries(Object.entries({ ...patch, updatedAt: new Date() }).map(([k, v]) => [`closing.${k}`, v])));
@@ -125,6 +126,8 @@ export function createClosingAgent({ db, store, bucket, send, sendImage, sendAud
           const job = (await tx.get(item.ref)).data(), lead = (await tx.get(ref)).data();
           if (!job || ms(job.leaseUntil) > now()) return null;
           if (!lead?.closing || lead.closing.state !== 'active' || closingPurchaseRecorded(lead) || lead.stopSequences === true) { if (lead?.closing && closingPurchaseRecorded(lead)) tx.update(ref, { 'closing.state': 'paid', 'closing.updatedAt': new Date() }); tx.delete(item.ref); return null; }
+          const hold = !lead.closing.inbox?.length && reminderHoldUntil(lead, now());
+          if (hold) { tx.update(item.ref, { nextAt: new Date(+hold + 3600000) }); return null; }
           if (job.sending) { tx.update(ref, { 'closing.state': 'paused', 'closing.error': 'Envío sin confirmación: revisa el chat antes de reanudar.', 'closing.updatedAt': new Date() }); tx.delete(item.ref); return null; }
           tx.update(item.ref, { owner, leaseUntil: new Date(now() + 180000) }); return lead;
         });
@@ -152,7 +155,8 @@ export function createClosingAgent({ db, store, bucket, send, sendImage, sendAud
           const business = Object.fromEntries(['companyName', 'activity', 'objective', 'offerings', 'serviceArea', 'customers', 'differentiators'].map(key => [key, acquired.briefWeb?.[key] || acquired.sampleAgent?.brief?.[key] || '']));
           const audioOptions = Object.entries(c.offer.audios || {}).filter(([, a]) => a.path && a.script && !c.sentAssets?.includes(a.path)).map(([moment, a]) => ({ moment, script: a.script }));
           const purpose = inbox.length ? 'reply' : c.count ? 'followup' : 'initial';
-          let turn = await interpret({ messages: [...history.slice(-6), ...inbox.map(m => ({ role: 'customer', text: m.text || '[archivo sin texto]', mediaType: m.mediaType || '' }))], offer: c.offer, state: { stage: c.stage || '', promiseCount: c.promiseCount || 0, promisedAt: ms(c.promisedAt) ? new Date(ms(c.promisedAt)).toISOString() : '', lastObjection: c.lastObjection || 'none' }, business, methods: cfg.methods, audioOptions, purpose, timezone: cfg.timezone, at: now() });
+          const reminder = inbox.length ? await interpretReminder({ text: inbox.map(m => m.text).filter(Boolean).join('\n'), history, previous: acquired.agentReminder || {}, at: now(), timezone: cfg.timezone }) : null;
+          let turn = reminder ? { action: 'wait', method: '', audioMoment: 'none', reply: '', resumeAt: '' } : await interpret({ messages: [...history.slice(-6), ...inbox.map(m => ({ role: 'customer', text: m.text || '[archivo sin texto]', mediaType: m.mediaType || '' }))], offer: c.offer, state: { stage: c.stage || '', promiseCount: c.promiseCount || 0, promisedAt: ms(c.promisedAt) ? new Date(ms(c.promisedAt)).toISOString() : '', lastObjection: c.lastObjection || 'none' }, business, methods: cfg.methods, audioOptions, purpose, timezone: cfg.timezone, at: now() });
           if (!inbox.length) turn = { ...turn, action: 'other', method: '', resumeAt: '' };
           if (!await current()) continue;
           let reply = conversationalClosingReply(turn, c.offer, cfg.methods), moment = turn.action === 'changes' ? 'changes' : ['payment', 'approve'].includes(turn.action) ? 'payment' : inbox.length ? '' : c.count ? 'followup' : 'offer';
@@ -171,7 +175,13 @@ export function createClosingAgent({ db, store, bucket, send, sendImage, sendAud
             reply = stage === 'awaiting_payment' ? '¿Pudiste realizar el pago o necesitas ayuda con el método que elegiste?' : c.count ? `Retomo tu muestra de ${acquired.briefWeb?.companyName || acquired.nombre || 'tu negocio'}. ¿Quedó alguna duda del plan o de cómo continuar?` : `¿Cómo viste la muestra de tu página?\n${closingReply('approve', c.offer, cfg.methods)}`;
           }
           if (['wait', 'promise'].includes(turn.action) && ms(turn.resumeAt) > now() && ms(turn.resumeAt) < now() + 90 * 86400000) reply = `${turn.reply ? reply + '\n' : 'De acuerdo. '}Retomamos el ${new Date(turn.resumeAt).toLocaleString('es-MX', { timeZone: cfg.timezone })}.`;
-          const deadline = reply && !c.deadlineMentioned && !payment && ['wait', 'promise', 'price', 'scope', 'approve', 'payment', 'other'].includes(turn.action) ? closingOfferDeadline(c.offer, cfg.timezone, now()) : '';
+          if (reminder) {
+            if (!await current()) continue;
+            const saved = await saveConversationReminder({ db, leadRef: ref, decision: reminder, key: `closing:${revision}:${inbox.map(m => m.id).join(':')}`, now, guard: latest => latest.closing?.state === 'active' && latest.closing.revision === revision });
+            if (!saved) continue;
+            reply = reminder.reply; moment = '';
+          }
+          const deadline = !reminder && reply && !c.deadlineMentioned && !payment && ['wait', 'promise', 'price', 'scope', 'approve', 'payment', 'other'].includes(turn.action) ? closingOfferDeadline(c.offer, cfg.timezone, now()) : '';
           if (deadline) reply += `\n\n${deadline}`;
           if (reply) await deliver(() => send(ref.id, reply));
           if (payment) await deliver(() => sendPayment(ref.id, payment.requestId));
@@ -193,7 +203,7 @@ export function createClosingAgent({ db, store, bucket, send, sendImage, sendAud
             const latest = (await tx.get(ref)).data(), job = (await tx.get(item.ref)).data();
             if (!job || job.owner !== owner || latest?.closing?.revision !== revision || latest.closing.state !== 'active') return;
             const nextHistory = [...history, ...inbox.map(m => ({ role: 'customer', text: clean(m.text, 1500) })), ...(reply ? [{ role: 'assistant', text: reply }] : [])].slice(-8);
-            const next = ['wait', 'promise'].includes(turn.action) && ms(turn.resumeAt) > now() && ms(turn.resumeAt) < now() + 90 * 86400000 ? nextClosingTime(ms(turn.resumeAt), cfg) : cfg.followupHours[Math.max(0, count - 1)] ? nextClosingTime(now() + cfg.followupHours[Math.max(0, count - 1)] * 3600000, cfg) : null;
+            const next = reminder ? null : ['wait', 'promise'].includes(turn.action) && ms(turn.resumeAt) > now() && ms(turn.resumeAt) < now() + 90 * 86400000 ? nextClosingTime(ms(turn.resumeAt), cfg) : cfg.followupHours[Math.max(0, count - 1)] ? nextClosingTime(now() + cfg.followupHours[Math.max(0, count - 1)] * 3600000, cfg) : null;
             tx.update(ref, { 'closing.state': stopped ? turn.action === 'stop' ? 'stopped' : 'handoff' : 'active', 'closing.stage': stage, 'closing.inbox': [], 'closing.lastMessageId': inbox.at(-1)?.id || c.lastMessageId || '', 'closing.history': nextHistory, 'closing.requestedChanges': turn.action === 'changes' ? clean([c.requestedChanges || '', ...inbox.map(m => m.text)].filter(Boolean).join('\n'), 3000) : c.requestedChanges || '', 'closing.count': count, 'closing.promiseCount': (c.promiseCount || 0) + (turn.action === 'promise' ? 1 : 0), 'closing.promisedAt': turn.action === 'promise' && ms(turn.resumeAt) > now() && ms(turn.resumeAt) < now() + 90 * 86400000 ? new Date(ms(turn.resumeAt)) : c.promisedAt || null, 'closing.acceptedAt': ['approve', 'payment', 'promise'].includes(turn.action) ? c.acceptedAt || new Date() : c.acceptedAt || null, 'closing.lastObjection': inbox.length && ['none', 'budget', 'trust', 'partners', 'value', 'timing', 'payment_method', 'unknown'].includes(turn.objection) ? turn.objection : c.lastObjection || 'none', 'closing.deadlineMentioned': c.deadlineMentioned === true || Boolean(deadline), 'closing.customerName': customerName, 'closing.email': email, 'closing.method': method || '', 'closing.error': '', 'closing.updatedAt': new Date() });
             if (stopped || !next) tx.delete(item.ref); else tx.update(item.ref, { nextAt: next, leaseUntil: new Date(0), sending: false });
             if (turn.action === 'handoff') tx.update(ref, { 'closing.review': { status: 'pending', reason: 'needs_review', customerMessage: clean(inbox.map(m => m.text).join('\n'), 2000), createdAt: new Date(now()) } });

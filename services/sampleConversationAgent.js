@@ -1,3 +1,4 @@
+import { interpretConversationReminder, saveConversationReminder } from './conversationReminders.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { HYBRID_CONVERSATION_INSTRUCTIONS, hasUntranscribedAdvisorReply } from './hybridConversation.js';
 import { DEFAULT_SAMPLE_MODEL, publicImageUrl, requestSampleOpenAI } from './aiSampleGenerator.js';
@@ -211,7 +212,7 @@ export function createSampleConversationContextLoader({ transcribe }) {
 }
 
 // Durable inbox + lease. Persist first, then answer one quiet batch rather than each fragment.
-export function createSampleConversationAgent({ db, send, generate, preparePayment, sendPayment, extract = extractConversationBrief, extractSales = extractWebsiteSalesTurn, resolveLegacyMode = resolveLegacyWebsiteMode, interpretApproval = interpretSampleApproval, transcribe, sendFlowAudio, sendPackage, onWelcomeSent = async () => {}, onInbound = async () => {}, loadAudioOptions = async () => [], loadConversationContext = async () => [], loadSalesKnowledge = async () => SAMPLE_CAMPAIGN_OFFER, debounceMs = 4000, imageDebounceMs = debounceMs ? Math.max(debounceMs, 8000) : 0, now = Date.now, logger = console }) {
+export function createSampleConversationAgent({ db, send, generate, preparePayment, sendPayment, interpretReminder = interpretConversationReminder, extract = extractConversationBrief, extractSales = extractWebsiteSalesTurn, resolveLegacyMode = resolveLegacyWebsiteMode, interpretApproval = interpretSampleApproval, transcribe, sendFlowAudio, sendPackage, onWelcomeSent = async () => {}, onInbound = async () => {}, loadAudioOptions = async () => [], loadConversationContext = async () => [], loadSalesKnowledge = async () => SAMPLE_CAMPAIGN_OFFER, debounceMs = 4000, imageDebounceMs = debounceMs ? Math.max(debounceMs, 8000) : 0, now = Date.now, logger = console }) {
   const timers = new Map();
   let resuming = false;
   let legacyCursor = null;
@@ -331,7 +332,10 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
         const currentHash = fingerprint(agent.brief || {});
         let decision;
         let approved = false;
-        if (hasUntranscribedAdvisorReply(conversationContext) && !/no me (?:escribas|env[ií]es)|cancelar|cancela|detente|pausa|hablar con (?:una persona|un humano|un asesor)/i.test(text)) {
+        const reminder = !failedAudio ? await interpretReminder({ text, history: [...(agent.history || []), ...conversationContext], previous: lead.agentReminder || {}, at: now() }) : null;
+        if (reminder) {
+          turn = { brief: agent.brief || {}, images, action: 'reminder', reminder, reply: reminder.reply, hash: agent.confirmationHash || '', batchKey, version: agent.version || '', audioMoment: '' };
+        } else if (hasUntranscribedAdvisorReply(conversationContext) && !/no me (?:escribas|env[ií]es)|cancelar|cancela|detente|pausa|hablar con (?:una persona|un humano|un asesor)/i.test(text)) {
           turn = { brief: agent.brief || {}, images, action: 'silent', reply: '', hash: agent.confirmationHash || '', batchKey, version: agent.version || '', audioMoment: '' };
         } else if (agent.mode === WEBSITE_SALES_MODE) {
           try { audioOptions = (await loadAudioOptions()).filter(audio => !agent.audioMomentsSent?.includes(audio.moment)); }
@@ -464,6 +468,7 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
       }
       if (!await isCurrent()) return;
       await leadRef.update({ 'sampleAgent.leaseUntil': new Date(now() + 5 * 60_000) });
+      if (turn.reminder && !await saveConversationReminder({ db, leadRef, decision: turn.reminder, key: `${agent.version}:${batchKey}:${expectedRevision}`, now, guard: latest => agentCanReply(latest) && latest.sampleAgent?.leaseOwner === owner && (latest.sampleAgent?.version || '') === (agent.version || '') && revision(latest) === expectedRevision })) return;
       let generation = anchorItem.generation || null;
       if (turn.action === 'generate' && !generation) {
         if (!await isCurrent()) return;
@@ -545,7 +550,7 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
         const current = (await tx.get(leadRef)).data() || {};
         if (current.sampleAgent?.leaseOwner !== owner || (current.sampleAgent.version || '') !== (agent.version || '')) throw new Error('El asistente fue pausado o actualizado durante el turno.');
         const enabled = current.sampleAgent.enabled && !['pause', 'handoff'].includes(turn.action) && !generation?.ready;
-        const status = generation?.ready ? 'completed' : !enabled ? 'paused' : turn.action === 'silent' ? agent.status || 'collecting' : ['generate', 'waiting_generation'].includes(turn.action) ? 'generating' : ['confirm', 'respond'].includes(turn.action) ? 'awaiting_confirmation' : agent.status === 'generating' ? 'generating' : 'collecting';
+        const status = generation?.ready ? 'completed' : !enabled ? 'paused' : ['silent', 'reminder'].includes(turn.action) ? agent.status || 'collecting' : ['generate', 'waiting_generation'].includes(turn.action) ? 'generating' : ['confirm', 'respond'].includes(turn.action) ? 'awaiting_confirmation' : agent.status === 'generating' ? 'generating' : 'collecting';
         tx.update(leadRef, {
           'sampleAgent.brief': turn.brief, 'sampleAgent.images': turn.images, 'sampleAgent.history': history,
           'sampleAgent.confirmationHash': ['confirm', 'respond', 'silent'].includes(turn.action) ? turn.hash : '',
@@ -564,7 +569,7 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
         for (const doc of docs) tx.update(doc.ref, { state: 'done' });
         if (revision(current) !== expectedRevision) rerun = true;
       });
-      if ((sentAudioMoment === 'welcome' || !agent.history?.length) && deliver && !['handoff', 'silent'].includes(turn.action)) {
+      if ((sentAudioMoment === 'welcome' || !agent.history?.length) && deliver && !['handoff', 'silent', 'reminder'].includes(turn.action)) {
         await onWelcomeSent({ leadRef, version: agent.version || '', revision: expectedRevision, textAlreadySent: !sentAudioMoment || Boolean(turn.audioIntro && turn.reply) }).catch(error => logger.warn('[sample-welcome-recovery]', error.message));
       }
     } catch (error) {

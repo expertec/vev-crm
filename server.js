@@ -8485,14 +8485,14 @@ app.delete('/api/whatsapp/reminders/:reminderId', async (req, res) => {
       return res.status(409).json({ error: `No se puede cancelar recordatorio en estado ${currentStatus || 'desconocido'}.` });
     }
 
-    await ref.set(
-      {
-        status: 'canceled',
-        processedAt: Timestamp.now(),
-        error: 'Cancelado manualmente',
-      },
-      { merge: true }
-    );
+    await db.runTransaction(async tx => {
+      const leadRef = db.collection('leads').doc(jobLeadId);
+      const currentJob = (await tx.get(ref)).data();
+      const lead = (await tx.get(leadRef)).data();
+      if (currentJob?.status !== 'pending') throw Error('El recordatorio ya cambió de estado.');
+      tx.update(ref, { status: 'canceled', processedAt: Timestamp.now(), error: 'Cancelado manualmente' });
+      if (lead?.agentReminder?.id === reminderId) tx.update(leadRef, { 'agentReminder.status': 'canceled', 'agentReminder.awaitingDate': false });
+    });
 
     return res.json({ success: true, canceled: true, reminderId, leadId: jobLeadId });
   } catch (error) {
