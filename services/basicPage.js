@@ -2,9 +2,41 @@ import { canGenerateAiSample } from './aiSampleAccess.js';
 import { AI_SAMPLE_VERSION, normalizeAiSampleInput, publicImageUrl } from './aiSampleGenerator.js';
 import { normalizeConversationBrief, sampleInputFromConversation } from './sampleConversationAgent.js';
 import { mergeSampleImages } from './sampleAgentContext.js';
+import { createHash } from 'node:crypto';
+import sharp from 'sharp';
 
 const fail = (message, status = 400) => Object.assign(new Error(message), { status });
 const text = (value) => String(value || '').trim();
+
+export function normalizeBasicPageDraft(value = {}) {
+  const source = value.draft || {};
+  const draft = normalizeAiSampleInput(source);
+  // Keep unfinished edits (including newlines) exactly as entered.
+  for (const [key, limit] of Object.entries({ companyInfo: 120, businessStory: 4000, businessObjective: 500, designDirection: 2000, colorPreference: 200, contactWhatsapp: 30, contactEmail: 160 })) {
+    if (typeof source[key] === 'string') draft[key] = source[key].slice(0, limit);
+  }
+  if (Array.isArray(source.keyItems)) draft.keyItems = source.keyItems.slice(0, 32).map(item => String(item).slice(0, 100));
+  return {
+    draft,
+    contextDraft: normalizeAiSampleInput(value.contextDraft || source),
+    images: (Array.isArray(value.images) ? value.images : []).filter(item => publicImageUrl(item?.url)).slice(0, 60)
+      .map(item => ({ url: publicImageUrl(item.url), caption: text(item.caption).slice(0, 500), uploaded: item.uploaded === true })),
+    documents: (Array.isArray(value.documents) ? value.documents : []).slice(0, 30).map(item => ({
+      name: text(item.name).slice(0, 250), status: item.status === 'analyzed' ? 'analyzed' : 'unread', summary: text(item.summary).slice(0, 10000),
+      warnings: (Array.isArray(item.warnings) ? item.warnings : []).slice(0, 8).map(warning => text(warning).slice(0, 500)),
+    })),
+    messageCount: Math.max(0, Number(value.messageCount) || 0), unknownAudios: Math.max(0, Number(value.unknownAudios) || 0),
+  };
+}
+
+export function mergeBasicPageContext(previous, fresh) {
+  const draft = { ...fresh.draft };
+  for (const [key, value] of Object.entries(previous.draft)) {
+    if (JSON.stringify(value) !== JSON.stringify(previous.contextDraft?.[key])) draft[key] = value;
+  }
+  const images = new Map([...fresh.images, ...previous.images].map(image => [image.url, image]));
+  return normalizeBasicPageDraft({ ...fresh, draft, contextDraft: fresh.draft, images: [...images.values()] });
+}
 
 // A lead can have a design before purchasing a plan. Serialize creation through
 // the lead so simultaneous requests reuse the same business without activating it.
@@ -106,6 +138,15 @@ export async function prepareBasicPage({ leadRef, lead, business, extract, readD
 }
 
 export function registerBasicPageRoutes(app, { db, readUser, resolveBusiness, extract, readDocument, uploadLogo, createSlug, queue, run }) {
+  const preparing = new Map();
+  const draftRefFor = leadRef => leadRef.collection('basicPageDrafts').doc('current');
+  const storeDraft = async (ref, prepared, expectedRevision) => db.runTransaction(async tx => {
+    const current = (await tx.get(ref)).data() || {};
+    if ((current.revision || 0) !== expectedRevision) throw fail('El borrador cambió en otra ventana. Vuelve a abrirlo para recuperar la versión más reciente.', 409);
+    const revision = expectedRevision + 1;
+    tx.set(ref, { prepared, revision, updatedAt: new Date() });
+    return revision;
+  });
   async function context(req) {
     const user = await readUser(req);
     if (!user) throw fail('Inicia sesión para crear la página básica.', 401);
@@ -126,7 +167,43 @@ export function registerBasicPageRoutes(app, { db, readUser, resolveBusiness, ex
     catch (error) { res.status(error.status || 500).json({ error: error.message || 'No se pudo crear la página básica.' }); }
   };
   app.post('/api/crm/basic-page/prepare', route(async (req, res, ctx) => {
-    res.json({ success: true, ...(await prepareBasicPage({ ...ctx, extract, readDocument })) });
+    const ref = draftRefFor(ctx.leadRef);
+    const saved = (await ref.get()).data();
+    if (saved?.prepared && req.body?.refresh !== true) return res.json({ success: true, ...saved.prepared, revision: saved.revision, restored: true });
+    if (req.body?.refresh === true && req.body.expectedRevision !== (saved?.revision || 0)) throw fail('El borrador cambió. Vuelve a abrirlo antes de actualizar el contexto.', 409);
+    if (!preparing.has(ctx.leadRef.id)) {
+      const work = (async () => {
+        const fresh = normalizeBasicPageDraft(await prepareBasicPage({ ...ctx, extract, readDocument }));
+        const prepared = saved?.prepared ? mergeBasicPageContext(saved.prepared, fresh) : fresh;
+        const revision = await storeDraft(ref, prepared, saved?.revision || 0);
+        return { success: true, ...prepared, revision, restored: false };
+      })();
+      preparing.set(ctx.leadRef.id, work);
+      work.finally(() => preparing.delete(ctx.leadRef.id)).catch(() => {});
+    }
+    res.json(await preparing.get(ctx.leadRef.id));
+  }));
+  app.post('/api/crm/basic-page/draft', route(async (req, res, { leadRef }) => {
+    const expectedRevision = req.body?.expectedRevision;
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || !req.body?.prepared?.draft) throw fail('Falta un borrador válido.');
+    const revision = await storeDraft(draftRefFor(leadRef), normalizeBasicPageDraft(req.body.prepared), expectedRevision);
+    res.json({ success: true, revision });
+  }));
+  app.post('/api/crm/basic-page/upload-image', route(async (req, res, { leadRef }) => {
+    const image = req.body?.image;
+    if (typeof image !== 'string' || image.length > 7_000_000 || !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(image)) throw fail('Elige una imagen PNG, JPG o WebP de hasta 5 MB.');
+    let normalized;
+    try {
+      const buffer = Buffer.from(image.split(',')[1], 'base64');
+      if (buffer.length > 5 * 1024 * 1024) throw Error('too large');
+      const metadata = await sharp(buffer, { limitInputPixels: 40_000_000 }).metadata();
+      if (!['png', 'jpeg', 'webp'].includes(metadata.format)) throw Error('invalid image');
+      normalized = await sharp(buffer, { limitInputPixels: 40_000_000 }).rotate().resize({ width: 2400, height: 2400, fit: 'inside', withoutEnlargement: true }).webp({ quality: 90 }).toBuffer();
+    } catch { throw fail('No se pudo leer la imagen. Usa un PNG, JPG o WebP válido de hasta 5 MB.'); }
+    const folder = `basic-drafts/${createHash('sha256').update(leadRef.id).digest('hex').slice(0, 24)}`;
+    const url = await uploadLogo(`data:image/webp;base64,${normalized.toString('base64')}`, folder, req.body?.kind === 'logo' ? 'logo' : 'photo');
+    if (!publicImageUrl(url)) throw fail('No se pudo guardar la imagen. Vuelve a intentarlo.', 500);
+    res.json({ success: true, url });
   }));
   app.post('/api/crm/basic-page/generate', route(async (req, res, { leadRef, lead, business, negocioRef }) => {
     if (['queued', 'running', 'sending', 'paused'].includes(business.aiSampleJob?.state)) throw fail('Ya hay una generación pendiente. Espera a que termine o resuélvela antes de crear la página básica.', 409);

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import sharp from 'sharp';
 import { prepareBasicPage, registerBasicPageRoutes } from '../services/basicPage.js';
 
 function harness({ user = { uid: 'seller', role: 'salesAgent' }, business = {}, lead = {} } = {}) {
@@ -7,11 +8,15 @@ function harness({ user = { uid: 'seller', role: 'salesAgent' }, business = {}, 
   let queued;
   let runs = 0;
   let created = 0;
+  let savedDraft;
+  let messageReads = 0;
+  let uploaded;
   const leadData = { assignedTo: 'seller', telefono: '528112345678', ...lead };
   const records = new Map(business === null ? [] : [['shop', { plan: 'basic', leadId: 'lead', slug: 'shop', ...business }]]);
   const businessRef = id => ({ id, get: async () => ({ exists: records.has(id), data: () => records.get(id) }) });
+  const draftRef = { id: 'current', get: async () => ({ exists: Boolean(savedDraft), data: () => savedDraft }) };
   const leadRef = { id: 'lead', get: async () => ({ exists: true, data: () => leadData }),
-    collection: () => ({ orderBy: () => ({ limit: () => ({ get: async () => ({ docs: [] }) }) }) }),
+    collection: name => name === 'basicPageDrafts' ? { doc: () => draftRef } : { orderBy: () => ({ limit: () => ({ get: async () => { messageReads++; return { docs: [] }; } }) }) },
   };
   const db = {
     collection: name => name === 'leads' ? { doc: () => leadRef } : {
@@ -21,6 +26,7 @@ function harness({ user = { uid: 'seller', role: 'salesAgent' }, business = {}, 
     runTransaction: async callback => callback({
       get: ref => ref.get(), create: (ref, data) => { created++; records.set(ref.id, data); },
       update: (_ref, patch) => Object.assign(leadData, patch),
+      set: (ref, data) => { assert.equal(ref, draftRef); savedDraft = structuredClone(data); },
     }),
   };
   registerBasicPageRoutes({ post: (path, handler) => handlers.set(`POST ${path}`, handler), get: (path, handler) => handlers.set(`GET ${path}`, handler) }, {
@@ -30,7 +36,7 @@ function harness({ user = { uid: 'seller', role: 'salesAgent' }, business = {}, 
       return found ? { negocioRef: businessRef(found[0]), negocioData: found[1] } : {};
     },
     extract: async () => assert.fail('No debe extraer al generar'),
-    uploadLogo: async () => 'https://storage.googleapis.com/test/new-logo.png',
+    uploadLogo: async (base64, folder, kind) => { uploaded = { base64, folder, kind }; return 'https://storage.googleapis.com/test/new-logo.png'; },
     createSlug: async () => 'taller-nuevo',
     queue: async (_db, ref, patch) => { queued = patch; records.set(ref.id, { ...records.get(ref.id), ...patch }); return { queued: true }; },
     run: async () => { runs++; },
@@ -38,6 +44,7 @@ function harness({ user = { uid: 'seller', role: 'salesAgent' }, business = {}, 
   return {
     queued: () => queued, runs: () => runs,
     created: () => created, records, leadData,
+    saved: () => savedDraft, messageReads: () => messageReads, uploaded: () => uploaded,
     async call(path = 'generate', body = {}, method = 'POST') {
       const response = { code: 200, status(code) { this.code = code; return this; }, json(body) { this.body = body; } };
       await handlers.get(`${method} /api/crm/basic-page/${path}`)({ body: { leadId: 'lead', ...body }, query: { leadId: 'lead' } }, response);
@@ -136,6 +143,74 @@ test('el estado de las muestras no se presenta como generación de página bási
   assert.equal(result.body.state, '');
   const basic = await harness({ business: { aiSampleJob: { purpose: 'basic-page', state: 'completed' } } }).call('status', {}, 'GET');
   assert.equal(basic.body.state, 'completed');
+});
+
+test('guarda descripción, logo y fotos del borrador y al reabrir no vuelve a analizar el historial', async () => {
+  const h = harness({ business: null });
+  const initial = await h.call('prepare');
+  assert.equal(initial.body.revision, 1);
+  const photo = 'https://storage.googleapis.com/test/photo.webp';
+  const logo = 'https://storage.googleapis.com/test/logo.webp';
+  const prepared = { ...initial.body, draft: { ...initial.body.draft, businessStory: 'Mi descripción editada\n', logoURL: logo, photoURLs: [photo], keyItems: ['Servicio A', ''] }, images: [{ url: photo, uploaded: true }] };
+  const saved = await h.call('draft', { prepared, expectedRevision: 1 });
+  assert.equal(saved.code, 200);
+  assert.equal(saved.body.revision, 2);
+  const reopened = await h.call('prepare');
+  assert.equal(reopened.body.restored, true);
+  assert.equal(reopened.body.draft.businessStory, 'Mi descripción editada\n');
+  assert.equal(reopened.body.draft.logoURL, logo);
+  assert.deepEqual(reopened.body.draft.photoURLs, [photo]);
+  assert.deepEqual(reopened.body.draft.keyItems, ['Servicio A', '']);
+  assert.equal(reopened.body.images[0].uploaded, true);
+  assert.equal(h.messageReads(), 1);
+  assert.equal(h.created(), 0);
+});
+
+test('rechaza un guardado antiguo para no perder cambios de otra ventana', async () => {
+  const h = harness();
+  const initial = await h.call('prepare');
+  const prepared = { ...initial.body, draft: { ...draft, businessStory: 'Cambios recientes' } };
+  assert.equal((await h.call('draft', { prepared, expectedRevision: 1 })).code, 200);
+  const stale = await h.call('draft', { prepared: initial.body, expectedRevision: 1 });
+  assert.equal(stale.code, 409);
+  assert.equal(h.saved().prepared.draft.businessStory, 'Cambios recientes');
+  assert.equal((await harness({ user: null }).call('draft', { prepared, expectedRevision: 0 })).code, 401);
+});
+
+test('dos aperturas simultáneas comparten la preparación sin reprocesar el historial', async () => {
+  const h = harness();
+  const opened = await Promise.all([h.call('prepare'), h.call('prepare')]);
+  assert.ok(opened.every(result => result.code === 200 && result.body.revision === 1));
+  assert.equal(h.messageReads(), 1);
+});
+
+test('actualizar el contexto es explícito y conserva los cambios manuales', async () => {
+  const h = harness({ lead: { nombre: 'Nombre del chat' } });
+  const initial = await h.call('prepare');
+  await h.call('draft', { expectedRevision: 1, prepared: { ...initial.body, draft: { ...initial.body.draft, companyInfo: 'Nombre corregido', photoURLs: ['https://storage.googleapis.com/test/own.webp'] } } });
+  h.leadData.nombre = 'Nuevo nombre en el chat';
+  h.leadData.telefono = '528112340000';
+  const refresh = await h.call('prepare', { refresh: true, expectedRevision: 2 });
+  assert.equal(refresh.code, 200);
+  assert.equal(refresh.body.draft.companyInfo, 'Nombre corregido');
+  assert.deepEqual(refresh.body.draft.photoURLs, ['https://storage.googleapis.com/test/own.webp']);
+  assert.equal(refresh.body.contextDraft.companyInfo, 'Nuevo nombre en el chat');
+  assert.equal(refresh.body.draft.contactWhatsapp, '528112340000');
+  assert.equal(h.messageReads(), 2);
+});
+
+test('sube fotos válidas sin activar un negocio y rechaza archivos disfrazados', async () => {
+  const h = harness({ business: null });
+  const png = await sharp({ create: { width: 4, height: 4, channels: 3, background: '#00ff00' } }).png().toBuffer();
+  const upload = await h.call('upload-image', { image: `data:image/png;base64,${png.toString('base64')}`, kind: 'photo' });
+  assert.equal(upload.code, 200);
+  assert.match(upload.body.url, /^https:/);
+  assert.equal(h.uploaded().kind, 'photo');
+  assert.match(h.uploaded().base64, /^data:image\/webp;base64,/);
+  assert.match(h.uploaded().folder, /^basic-drafts\/[a-f0-9]{24}$/);
+  assert.equal(h.created(), 0);
+  assert.equal((await h.call('upload-image', { image: 'data:image/png;base64,aGVsbG8=' })).code, 400);
+  assert.equal((await harness({ user: { uid: 'other', role: 'salesAgent' } }).call('upload-image', { image: `data:image/png;base64,${png.toString('base64')}` })).code, 403);
 });
 
 test('recupera el historial completo por páginas y aplica correcciones al brief acumulado', async () => {

@@ -5559,7 +5559,7 @@ registerBasicPageRoutes(app, {
   resolveBusiness: resolveNegocioByIdentity, extract: extractSampleBrief,
   readDocument: createPresentationContextReader({ bucket: admin.storage().bucket() }),
   createSlug: ensureUniqueSlug,
-  uploadLogo: (base64, slug) => uploadBase64Image({ base64, folder: `web-assets/${slug.toLowerCase()}`, filenamePrefix: 'basic_logo' }),
+  uploadLogo: (base64, slug, kind = 'logo') => uploadBase64Image({ base64, folder: `web-assets/${slug.toLowerCase()}`, filenamePrefix: `basic_${kind}_${randomUUID()}` }),
   queue: queueAiSampleJob,
   run: (negocioRef) => runAiSampleJob({ ...aiSampleJobOptions(), negocioRef }),
 });
