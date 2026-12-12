@@ -6,18 +6,38 @@ function harness({ user = { uid: 'seller', role: 'salesAgent' }, business = {}, 
   const handlers = new Map();
   let queued;
   let runs = 0;
-  const leadRef = { id: 'lead', get: async () => ({ exists: true, data: () => ({ assignedTo: 'seller', telefono: '528112345678', ...lead }) }) };
+  let created = 0;
+  const leadData = { assignedTo: 'seller', telefono: '528112345678', ...lead };
+  const records = new Map(business === null ? [] : [['shop', { plan: 'basic', leadId: 'lead', slug: 'shop', ...business }]]);
+  const businessRef = id => ({ id, get: async () => ({ exists: records.has(id), data: () => records.get(id) }) });
+  const leadRef = { id: 'lead', get: async () => ({ exists: true, data: () => leadData }),
+    collection: () => ({ orderBy: () => ({ limit: () => ({ get: async () => ({ docs: [] }) }) }) }),
+  };
+  const db = {
+    collection: name => name === 'leads' ? { doc: () => leadRef } : {
+      doc: (id = 'new-shop') => businessRef(id),
+      where: (_field, _op, leadId) => ({ limit: () => ({ get: async () => ({ docs: [...records].filter(([, data]) => data.leadId === leadId).map(([id, data]) => ({ ref: businessRef(id), data: () => data })) }) }) }),
+    },
+    runTransaction: async callback => callback({
+      get: ref => ref.get(), create: (ref, data) => { created++; records.set(ref.id, data); },
+      update: (_ref, patch) => Object.assign(leadData, patch),
+    }),
+  };
   registerBasicPageRoutes({ post: (path, handler) => handlers.set(`POST ${path}`, handler), get: (path, handler) => handlers.set(`GET ${path}`, handler) }, {
-    db: { collection: () => ({ doc: () => leadRef }) }, readUser: async () => user,
-    resolveBusiness: async () => ({ negocioRef: { id: 'shop' }, negocioData: { plan: 'basic', leadId: 'lead', slug: 'shop', ...business } }),
+    db, readUser: async () => user,
+    resolveBusiness: async () => {
+      const found = [...records][0];
+      return found ? { negocioRef: businessRef(found[0]), negocioData: found[1] } : {};
+    },
     extract: async () => assert.fail('No debe extraer al generar'),
     uploadLogo: async () => 'https://storage.googleapis.com/test/new-logo.png',
     createSlug: async () => 'taller-nuevo',
-    queue: async (_db, _ref, patch) => { queued = patch; return { queued: true }; },
+    queue: async (_db, ref, patch) => { queued = patch; records.set(ref.id, { ...records.get(ref.id), ...patch }); return { queued: true }; },
     run: async () => { runs++; },
   });
   return {
     queued: () => queued, runs: () => runs,
+    created: () => created, records, leadData,
     async call(path = 'generate', body = {}, method = 'POST') {
       const response = { code: 200, status(code) { this.code = code; return this; }, json(body) { this.body = body; } };
       await handlers.get(`${method} /api/crm/basic-page/${path}`)({ body: { leadId: 'lead', ...body }, query: { leadId: 'lead' } }, response);
@@ -40,12 +60,47 @@ test('la ruta independiente fuerza ai-page-v1 y conserva dirección y suscripci�
   assert.equal(h.runs(), 1);
 });
 
-test('exige sesión, acceso al contacto y plan básico', async () => {
+test('exige sesión y acceso al contacto', async () => {
   assert.equal((await harness({ user: null }).call()).code, 401);
   assert.equal((await harness({ user: { role: 'salesAgent', uid: 'other' } }).call()).code, 403);
   assert.equal((await harness({ business: { leadId: 'other' } }).call()).code, 403);
-  assert.equal((await harness({ business: { plan: 'pro' } }).call()).code, 409);
-  assert.equal((await harness({ business: { plan: 'pending' } }).call()).code, 409);
+});
+
+test('genera antes de activar el plan y conserva cualquier suscripción existente', async () => {
+  for (const plan of ['', 'pending', 'trial', 'pro', 'basic']) {
+    const h = harness({ business: { plan, subscriptionStatus: 'pending', pin: '1234' } });
+    assert.equal((await h.call('generate', { draft })).code, 202);
+    assert.equal(h.records.get('shop').plan, plan);
+    assert.equal(h.records.get('shop').subscriptionStatus, 'pending');
+    assert.equal(h.records.get('shop').pin, '1234');
+    assert.equal(h.queued().plan, undefined);
+  }
+});
+
+test('sin negocio puede consultar estado y preparar datos sin crear ni activar nada', async () => {
+  const h = harness({ business: null, lead: { nombre: 'Taller' } });
+  const status = await h.call('status', {}, 'GET');
+  assert.equal(status.code, 200);
+  assert.equal(status.body.state, '');
+  const prepared = await h.call('prepare');
+  assert.equal(prepared.code, 200);
+  assert.equal(prepared.body.draft.companyInfo, 'Taller');
+  assert.equal(h.created(), 0);
+  assert.equal(h.records.size, 0);
+});
+
+test('crea y reutiliza el negocio al generar sin conceder plan, PIN ni acceso contratado', async () => {
+  const h = harness({ business: null });
+  const result = await h.call('generate', { draft });
+  assert.equal(result.code, 202);
+  assert.equal(result.body.negocioId, 'new-shop');
+  assert.equal(h.created(), 1);
+  assert.equal(h.leadData.basicPageNegocioId, 'new-shop');
+  const saved = h.records.get('new-shop');
+  assert.equal(saved.sampleGenerator, 'ai-page-v1');
+  for (const field of ['plan', 'subscriptionStatus', 'planActivatedAt', 'planStartDate', 'planRenewalDate', 'pin']) assert.equal(saved[field], undefined);
+  assert.equal((await h.call('generate', { draft })).code, 202);
+  assert.equal(h.created(), 1);
 });
 
 test('un negocio recién contratado obtiene su dirección aunque aún no tenga muestra', async () => {

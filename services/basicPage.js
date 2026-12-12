@@ -6,6 +6,35 @@ import { mergeSampleImages } from './sampleAgentContext.js';
 const fail = (message, status = 400) => Object.assign(new Error(message), { status });
 const text = (value) => String(value || '').trim();
 
+// A lead can have a design before purchasing a plan. Serialize creation through
+// the lead so simultaneous requests reuse the same business without activating it.
+export async function ensureBasicPageBusiness(db, leadRef, lead) {
+  return db.runTransaction(async tx => {
+    const currentLead = (await tx.get(leadRef)).data() || {};
+    const businesses = db.collection('Negocios');
+    if (currentLead.basicPageNegocioId) {
+      const ref = businesses.doc(currentLead.basicPageNegocioId);
+      const snapshot = await tx.get(ref);
+      if (snapshot.exists) {
+        const business = snapshot.data();
+        if (business.leadId !== leadRef.id) throw fail('El negocio no corresponde a este contacto.', 403);
+        return { negocioRef: ref, business };
+      }
+    }
+    const existing = await tx.get(businesses.where('leadId', '==', leadRef.id).limit(1));
+    const found = existing.docs[0];
+    const negocioRef = found?.ref || businesses.doc();
+    const business = found ? found.data() : {
+      leadId: leadRef.id, leadPhone: text(lead.telefono).replace(/\D/g, ''),
+      companyInfo: text(lead.businessName || lead.nombre), source: 'crm_basic_page',
+      createdAt: new Date(), updatedAt: new Date(),
+    };
+    if (!found) tx.create(negocioRef, business);
+    tx.update(leadRef, { basicPageNegocioId: negocioRef.id });
+    return { negocioRef, business };
+  });
+}
+
 // Read the entire web conversation in chronological batches, including saved transcripts.
 export async function prepareBasicPage({ leadRef, lead, business, extract, readDocument }) {
   let cursor;
@@ -87,11 +116,9 @@ export function registerBasicPageRoutes(app, { db, readUser, resolveBusiness, ex
     if (!snap.exists) throw fail('Contacto no encontrado.', 404);
     const lead = snap.data();
     if (!canGenerateAiSample(user, lead)) throw fail('No tienes acceso a este contacto.', 403);
-    const resolved = await resolveBusiness({ leadId, phoneDigits: text(lead.telefono).replace(/\D/g, '') });
+    const resolved = await resolveBusiness({ negocioId: lead.basicPageNegocioId || '', leadId, phoneDigits: text(lead.telefono).replace(/\D/g, '') });
     const business = resolved.negocioData || {};
-    if (!resolved.negocioRef) throw fail('Activa el plan básico del negocio antes de generar su página.', 409);
     if (business.leadId && business.leadId !== leadId) throw fail('El negocio no corresponde a este contacto.', 403);
-    if (!['basic', 'basico'].includes(text(business.plan).toLowerCase())) throw fail('Este negocio debe tener el plan básico activado.', 409);
     return { leadRef, lead, business, negocioRef: resolved.negocioRef };
   }
   const route = handler => async (req, res) => {
@@ -106,7 +133,9 @@ export function registerBasicPageRoutes(app, { db, readUser, resolveBusiness, ex
     const input = normalizeAiSampleInput(req.body?.draft || {});
     if (!input.companyInfo || !input.businessStory || !input.contactWhatsapp) throw fail('Completa nombre, descripción y WhatsApp.');
     if (!input.logoURL && !req.body?.logoBase64 && !input.primaryColor && !input.colorPreference) throw fail('Selecciona colores o pide una propuesta de color.');
-    // Keep the contracted business URL and subscription. Only design fields come from the browser.
+    if (!negocioRef) ({ negocioRef, business } = await ensureBasicPageBusiness(db, leadRef, lead));
+    if (['queued', 'running', 'sending', 'paused'].includes(business.aiSampleJob?.state)) throw fail('Ya hay una generación pendiente. Espera a que termine o resuélvela antes de crear la página básica.', 409);
+    // Preserve any existing URL/subscription; creating a design never activates a plan.
     input.slug = business.slug || business.schema?.slug || await createSlug(input.companyInfo);
     if (req.body?.logoBase64) {
       if (typeof req.body.logoBase64 !== 'string' || req.body.logoBase64.length > 7_000_000 || !/^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(req.body.logoBase64)) throw fail('El logo debe ser PNG, JPG o WebP de hasta 5 MB.');
