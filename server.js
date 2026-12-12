@@ -113,6 +113,8 @@ import { generateCompleteSchema } from './schemaGenerator.js';
 import { AI_SAMPLE_VERSION, samplePageDocument } from './services/aiSampleGenerator.js';
 import { registerBasicPageRoutes } from './services/basicPage.js';
 import { createPresentationContextReader } from './services/presentationContext.js';
+import { queueBasicPageJob, runBasicPageJob, resumeBasicPageJobs } from './services/basicPageJobs.js';
+import { isBasicPage, basicPageJobOf } from './services/basicPagePolicy.js';
 import { queueAiSampleJob, runAiSampleJob, resumeAiSampleJobs, scheduleAiSampleFollowup, controlAiSampleJob } from './services/aiSampleJobs.js';
 import { canGenerateAiSample, readAiSampleUser, isAiSampleAvailable } from './services/aiSampleAccess.js';
 import { buildAiSamplePublicUrl } from './services/sampleUrls.js';
@@ -1257,7 +1259,7 @@ function buildLeadFormUrl(baseUrl, { negocioId = '', leadId = '', phone = '' } =
 }
 
 function buildSiteUrl(negocioData = {}) {
-  if (isAiSampleAvailable(negocioData)) return buildAiSamplePublicUrl(resolveSiteSlug(negocioData));
+  if (isBasicPage(negocioData) || isAiSampleAvailable(negocioData)) return buildAiSamplePublicUrl(resolveSiteSlug(negocioData));
   const slug = resolveSiteSlug(negocioData);
 
   if (!slug) return '';
@@ -1301,7 +1303,7 @@ function serializeNegocio(negocioId, negocioData = {}, context = {}) {
     dominio: String(negocioData.dominio || ''),
     siteUrl,
     panelUrl,
-    sampleUrl: isAiSampleAvailable(negocioData) ? siteUrl : String(negocioData.sampleLinkSentUrl || '') || buildSampleFormUrl(leadPhone),
+    sampleUrl: isBasicPage(negocioData) ? '' : isAiSampleAvailable(negocioData) ? siteUrl : String(negocioData.sampleLinkSentUrl || '') || buildSampleFormUrl(leadPhone),
     trialActive: negocioData.trialActive === true,
     templateId: String(negocioData.templateId || ''),
     schema: (negocioData?.schema && typeof negocioData.schema === 'object') ? negocioData.schema : null,
@@ -1314,7 +1316,8 @@ function serializeNegocio(negocioId, negocioData = {}, context = {}) {
     keyItems: Array.isArray(negocioData.keyItems) ? negocioData.keyItems : [],
     logoURL: String(negocioData.logoURL || negocioData.schema?.brand?.logo || ''),
     photoURLs: Array.isArray(negocioData.photoURLs) ? negocioData.photoURLs : [],
-    aiSampleJob: negocioData.aiSampleJob ? {
+    basicPageJob: isBasicPage(negocioData) ? { state: basicPageJobOf(negocioData).state || '', error: basicPageJobOf(negocioData).error || '' } : null,
+    aiSampleJob: negocioData.aiSampleJob && !isBasicPage(negocioData) ? {
       purpose: String(negocioData.aiSampleJob.purpose || 'sample'),
       state: String(negocioData.aiSampleJob.state || ''),
       error: String(negocioData.aiSampleJob.error || ''),
@@ -5442,6 +5445,7 @@ app.get('/api/web/ai-sample/:publicCode', async (req, res) => {
   try {
     const context = await resolveNegocioBySamplePublicCode(req.params.publicCode);
     const data = context.negocioData || {};
+    if (isBasicPage(data)) return res.status(404).json({ error: 'Las páginas básicas se consultan por su dirección pública.' });
     if (!isAiSampleAvailable(data)) return res.status(404).json({ error: 'Esta muestra no está disponible.' });
     return res.json({ title: data.schema.aiPage.title, document: samplePageDocument(data.schema.aiPage, data.schema.brand?.logo) });
   } catch (error) {
@@ -5474,6 +5478,7 @@ const metaSampleSentTracker = createMetaSampleSentTracker({
 });
 
 async function deliverAiSample(negocio) {
+  if (isBasicPage(negocio)) throw new Error('Una página básica no admite entrega ni seguimiento de muestras.');
   const currentJob = (await db.collection('Negocios').doc(negocio.id).get()).data()?.aiSampleJob;
   if (currentJob?.id !== negocio.aiSampleJob?.id || currentJob?.state !== 'sending') throw new Error('La entrega de esta muestra no está autorizada.');
   const sampleUrl = buildAiSamplePublicUrl(resolveSiteSlug(negocio));
@@ -5560,8 +5565,8 @@ registerBasicPageRoutes(app, {
   readDocument: createPresentationContextReader({ bucket: admin.storage().bucket() }),
   createSlug: ensureUniqueSlug,
   uploadLogo: (base64, slug, kind = 'logo') => uploadBase64Image({ base64, folder: `web-assets/${slug.toLowerCase()}`, filenamePrefix: `basic_${kind}_${randomUUID()}` }),
-  queue: queueAiSampleJob,
-  run: (negocioRef) => runAiSampleJob({ ...aiSampleJobOptions(), negocioRef }),
+  queue: queueBasicPageJob,
+  run: (negocioRef) => runBasicPageJob({ db, bucket: admin.storage().bucket(), negocioRef }),
 });
 registerSamplePackageRoutes(app, { db, bucket: admin.storage().bucket(), readUser: (req) => readAiSampleUser(req, { admin, db }), invalidate: () => loadSampleSalesKnowledge.invalidate() });
 const closingStore = createClosingConfigStore(db);
@@ -10141,6 +10146,7 @@ app.post('/api/track/link-open', async (req, res) => {
       const negocioData = negocioCtx.negocioData || {};
       const tracking = negocioCtx.tracking || {};
       negocioId = String(negocioCtx.negocioId || tracking.negocioId || '').trim();
+      if (isBasicPage(negocioData)) return res.json({ success: true, ignored: true });
       slug = String(resolveNegocioSlug(negocioData) || tracking.slug || '').trim();
       publicCodeResponseSlug = slug;
       leadId = String(tracking.leadId || negocioData.leadId || '').trim();
@@ -10175,6 +10181,7 @@ app.post('/api/track/link-open', async (req, res) => {
       const negocioData = negocioCtx.negocioData || {};
       const tracking = negocioCtx.tracking || {};
       const expectedSlug = String(resolveNegocioSlug(negocioData) || tracking.slug || '').trim();
+      if (isBasicPage(negocioData)) return res.json({ success: true, ignored: true });
       if (!expectedSlug || safeSlug !== expectedSlug) {
         return res.status(403).json({ error: 'Token inválido para esta muestra.' });
       }
@@ -10203,6 +10210,7 @@ app.post('/api/track/link-open', async (req, res) => {
         .get();
       if (!snap.empty) {
         const d = snap.docs[0].data() || {};
+        if (isBasicPage(d)) return res.json({ success: true, ignored: true });
         leadPhone = d.leadPhone || leadPhone;
       }
     }
@@ -10610,6 +10618,7 @@ cron.schedule('* * * * *', () => {
   closingFulfillment.tick().catch(err => console.warn('[closing-fulfillment]', err.message));
   sampleConversationAgent.resume().catch((err) => console.warn('[sample-agent] recuperación:', err?.message || err));
   resumeAiSampleJobs(aiSampleJobOptions()).catch((err) => console.warn('[ai-sample] recuperación:', err?.message || err));
+  resumeBasicPageJobs({ db, bucket: admin.storage().bucket() }).catch(err => console.warn('[basic-page] recuperación:', err.message));
   console.log(
     '⏱️ generateSiteSchemas:',
     new Date().toISOString()
@@ -10663,6 +10672,7 @@ cron.schedule('0 * * * *', async () => {
 
     for (const doc of expiredTrials.docs) {
       const negocioData = doc.data() || {};
+      if (isBasicPage(negocioData)) continue;
       await doc.ref.update({
         trialActive: false,
         plan: 'expired',

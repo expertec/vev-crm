@@ -2,6 +2,7 @@ import { buildAiSamplePublicUrl } from './sampleUrls.js';
 import { randomUUID } from 'node:crypto';
 import { AI_SAMPLE_VERSION, aiSampleInputHash, generateAiSample, normalizeAiSampleInput, publicImageUrl } from './aiSampleGenerator.js';
 import { syncAiSampleFailure } from './aiSampleFailure.js';
+import { isBasicPage } from './basicPagePolicy.js';
 
 const LEASE_MS = 15 * 60_000;
 const runningJobs = new Set();
@@ -50,6 +51,7 @@ export async function queueAiSampleJob(db, negocioRef, data) {
   return db.runTransaction(async (tx) => {
     const current = (await tx.get(negocioRef)).data() || {};
     const job = current.aiSampleJob || {};
+    if (purpose !== 'basic-page' && isBasicPage(current)) throw Object.assign(Error('Esta página básica se administra desde Generar página básica.'), { status: 409 });
     if (purpose === 'basic-page' && ['queued', 'running', 'sending', 'paused'].includes(job.state) && job.purpose !== purpose) {
       throw Object.assign(Error('Ya hay una generación de muestra pendiente para este negocio.'), { status: 409 });
     }

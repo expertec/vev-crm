@@ -4,6 +4,8 @@ import { normalizeConversationBrief, sampleInputFromConversation } from './sampl
 import { mergeSampleImages } from './sampleAgentContext.js';
 import { createHash } from 'node:crypto';
 import sharp from 'sharp';
+import { basicPageJobOf, isBasicPage, isBasicPageAvailable } from './basicPagePolicy.js';
+import { samplePageDocument } from './aiSampleGenerator.js';
 
 const fail = (message, status = 400) => Object.assign(new Error(message), { status });
 const text = (value) => String(value || '').trim();
@@ -206,6 +208,7 @@ export function registerBasicPageRoutes(app, { db, readUser, resolveBusiness, ex
     res.json({ success: true, url });
   }));
   app.post('/api/crm/basic-page/generate', route(async (req, res, { leadRef, lead, business, negocioRef }) => {
+    if (['queued', 'running'].includes(basicPageJobOf(business).state)) throw fail('La página básica ya se está generando.', 409);
     if (['queued', 'running', 'sending', 'paused'].includes(business.aiSampleJob?.state)) throw fail('Ya hay una generación pendiente. Espera a que termine o resuélvela antes de crear la página básica.', 409);
     const input = normalizeAiSampleInput(req.body?.draft || {});
     if (!input.companyInfo || !input.businessStory || !input.contactWhatsapp) throw fail('Completa nombre, descripción y WhatsApp.');
@@ -222,13 +225,29 @@ export function registerBasicPageRoutes(app, { db, readUser, resolveBusiness, ex
     }
     const patch = { ...input, leadId: leadRef.id, leadPhone: text(lead.telefono).replace(/\D/g, ''),
       sampleGenerator: AI_SAMPLE_VERSION, designVersion: AI_SAMPLE_VERSION, generationPurpose: 'basic-page',
-      source: 'crm_basic_page', reviewBeforeSend: true, updatedAt: new Date() };
+      source: 'crm_basic_page', pageType: 'basic', updatedAt: new Date() };
     const result = await queue(db, negocioRef, patch);
     if (result.queued) void run(negocioRef);
     res.status(result.queued ? 202 : 200).json({ success: true, ...result, negocioId: negocioRef.id, slug: input.slug });
   }));
   app.get('/api/crm/basic-page/status', route(async (req, res, { business }) => {
-    const job = business.aiSampleJob || {};
-    res.json({ state: job.purpose === 'basic-page' ? job.state : '', error: job.purpose === 'basic-page' ? job.error || '' : '', slug: business.slug || '' });
+    const job = basicPageJobOf(business);
+    res.json({ state: job.state || '', error: job.error || '', slug: business.slug || '' });
   }));
+  app.get('/api/web/basic-page/:slug', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    if (!/^[a-z0-9][a-z0-9_-]{0,99}$/i.test(req.params.slug || '')) return res.status(400).json({ error: 'Dirección de página inválida.' });
+    try {
+      const snapshot = await db.collection('Negocios').where('slug', '==', req.params.slug).limit(1).get();
+      const data = snapshot.docs[0]?.data() || {};
+      if (!isBasicPage(data)) return res.status(404).json({ error: 'Esta página básica no está disponible.' });
+      if (!isBasicPageAvailable(data)) {
+        const job = basicPageJobOf(data);
+        return res.status(['queued', 'running'].includes(job.state) ? 202 : 404).json({ state: job.state, error: job.error || 'La página todavía no está disponible.' });
+      }
+      const document = samplePageDocument(data.schema.aiPage, data.schema.brand?.logo).replace('<meta name="robots" content="noindex,nofollow">', '');
+      return res.json({ title: data.schema.aiPage.title, document, pageType: 'basic' });
+    } catch { return res.status(500).json({ error: 'No se pudo cargar la página básica.' }); }
+  });
 }

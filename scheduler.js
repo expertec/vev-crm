@@ -18,6 +18,7 @@ import {
 // ⭐ IMPORTAR EL NUEVO GENERADOR
 import { generateCompleteSchema } from './schemaGenerator.js';
 import { buildAiSamplePublicUrl } from './services/sampleUrls.js';
+import { isBasicPage } from './services/basicPagePolicy.js';
 
 const { FieldValue } = admin.firestore;
 const execFileAsync = promisify(execFile);
@@ -128,6 +129,7 @@ async function generateUniqueSamplePublicCode(currentNegocioId = '') {
 }
 
 export async function ensureSampleOpenTracking(negocio = {}, { slug = '', leadId = '', leadPhone = '' } = {}) {
+  if (isBasicPage(negocio)) return { token: '', sampleUrl: '' };
   const negocioId = String(negocio?.id || '').trim();
   if (!negocioId) return { token: '', sampleUrl: '' };
 
@@ -863,6 +865,7 @@ export async function enviarMensaje(lead, mensaje) {
 }
 
 export async function enviarSitioWebPorWhatsApp(negocio) {
+  if (isBasicPage(negocio)) return false;
   const slug = negocio?.slug || negocio?.schema?.slug;
   const phoneRaw = negocio?.leadPhone;
   
@@ -1119,6 +1122,7 @@ export async function archivarNegociosAntiguos() {
         console.log(`💎 Negocio ${doc.id} tiene plan (${data.plan}), no se archiva.`);
         continue;
       }
+      if (isBasicPage(data)) continue;
 
       await db.collection('ArchivoNegocios').doc(doc.id).set({
         ...data,
