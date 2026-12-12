@@ -1,4 +1,14 @@
 import { createHash } from 'node:crypto';
+import { VENBO_PROFILE } from './businessUnitProfiles/venbo.js';
+
+const CODE_PROFILES = { venbo: VENBO_PROFILE };
+export function applyCodeManagedBehavior(unit) {
+  const profile = CODE_PROFILES[unit.id];
+  if (!profile) return unit;
+  return { ...unit, configurationMode: 'code', behaviorRevision: createHash('sha256').update(JSON.stringify(profile)).digest('hex'),
+    agent: { ...unit.agent, ...structuredClone(profile.agent) },
+    followup: { ...unit.followup, ...structuredClone(profile.followup) } };
+}
 
 export const WEB_UNIT_ID = 'web';
 export const UNIT_STAGES = ['new', 'qualifying', 'demo', 'proposal', 'won', 'lost'];
@@ -34,7 +44,7 @@ export function normalizeBusinessUnit(raw, id) {
   const timezone = clean(raw.timezone || 'America/Monterrey', 80);
   new Intl.DateTimeFormat('es-MX', { timeZone: timezone }).format();
   const words = value => [...new Set((Array.isArray(value) ? value : []).map(v => clean(v, 100)).filter(Boolean))].slice(0, 30);
-  return { id, name: clean(raw.name, 100), description: clean(raw.description, 500), active: raw.active !== false,
+  return applyCodeManagedBehavior({ id, name: clean(raw.name, 100), description: clean(raw.description, 500), active: raw.active !== false,
     engine: id === WEB_UNIT_ID ? 'legacy-web' : 'conversation', timezone,
     channel: raw.channel === 'dedicated' && id !== WEB_UNIT_ID ? 'dedicated' : 'shared',
     keywords: words(raw.keywords), campaignIds: words(raw.campaignIds),
@@ -43,16 +53,13 @@ export function normalizeBusinessUnit(raw, id) {
       welcome: clean(raw.agent?.welcome, 1500), handoff: clean(raw.agent?.handoff || 'Reviso tu consulta para darte la información correcta. Quedo pendiente por aquí.', 1000) },
     followup: { enabled: raw.followup?.enabled === true, hours: hours.map(Number),
       message: clean(raw.followup?.message || `Hola, te escribo de ${clean(raw.name, 100)}. ¿Te gustaría que retomemos la información?`, 1500) },
-  };
+  });
 }
 
 export const DEFAULT_BUSINESS_UNITS = [
   normalizeBusinessUnit({ name: 'Páginas web · Negocios Web MX', description: 'Venta y preparación de páginas web.', keywords: ['página web', 'páginas web', 'sitio web', 'negocioswebmx'], active: true }, 'web'),
   normalizeBusinessUnit({ name: 'Venbo', description: 'Sistema de control de asistencia de Negocios Web MX.', keywords: ['venbo', 'control de asistencia', 'sistema de asistencia'], active: true,
-    agent: { name: 'Asistente Venbo', knowledge: 'Venbo es una unidad de negocio de Negocios Web MX. Es un sistema de control de asistencia que ya está desarrollado. No hay precios, funciones específicas, métodos de registro, integraciones ni condiciones comerciales confirmadas en esta configuración.',
-      instructions: 'Atiende interesados en Venbo. Conoce el nombre, la empresa, cuántas personas necesitan registrar y qué problema buscan resolver. Pregunta solo lo pendiente, de manera natural. Si pide una demostración, registra el interés y solicita atención humana para coordinarla. No prometas una cita, acceso ni activación sin confirmación.',
-      welcome: 'Hola, gracias por tu interés en Venbo, nuestro sistema de control de asistencia. ¿Para qué empresa lo estás buscando?' },
-    followup: { enabled: true, hours: [24, 48], message: 'Hola, te escribo de Venbo, de Negocios Web MX. ¿Te gustaría que retomemos la información sobre el control de asistencia para tu empresa?' },
+    followup: { enabled: true },
   }, 'venbo'),
 ];
 
@@ -63,7 +70,7 @@ export function createBusinessUnitStore({ db, now = Date.now }) {
     if (!fresh && cache && now() - cache.at < 10000) return structuredClone(cache.units);
     const snap = await collection.limit(101).get();
     const units = new Map(DEFAULT_BUSINESS_UNITS.map(unit => [unit.id, unit]));
-    for (const doc of snap.docs) units.set(doc.id, { ...doc.data(), id: doc.id });
+    for (const doc of snap.docs) units.set(doc.id, applyCodeManagedBehavior({ ...doc.data(), id: doc.id }));
     const result = [...units.values()].sort((a, b) => a.id === 'web' ? -1 : b.id === 'web' ? 1 : a.name.localeCompare(b.name));
     cache = { at: now(), units: result };
     return structuredClone(result);

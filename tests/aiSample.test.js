@@ -300,6 +300,46 @@ function memoryDb() {
   return { db, ref, read: () => data };
 }
 
+test('página básica usa el mismo generador, conserva el plan y termina sin entregar ni sincronizar la muestra', async () => {
+  const { db, ref, read } = memoryDb();
+  await ref.update({ plan: 'basic', expiresAt: '2027-12-11', pin: '1234', sampleFlowType: 'funnel' });
+  await queueAiSampleJob(db, ref, { ...business, generationPurpose: 'basic-page', reviewBeforeSend: true });
+  // If it attempted to synchronize a sample agent this DB would throw (no collection method).
+  await ref.update({ leadId: 'lead-1' });
+  await runAiSampleJob({ db, negocioRef: ref, bucket: {},
+    generate: async input => ({ aiPage: { version: 'ai-page-v1', inputHash: aiSampleInputHash(input) } }),
+    sendReady: async () => assert.fail('Una página básica no envía la muestra'),
+  });
+  assert.equal(read().aiSampleJob.purpose, 'basic-page');
+  assert.equal(read().aiSampleJob.state, 'completed');
+  assert.equal(read().status, 'Página básica lista');
+  assert.equal(read().schema.aiPage.version, 'ai-page-v1');
+  assert.equal(read().plan, 'basic');
+  assert.equal(read().expiresAt, '2027-12-11');
+  assert.equal(read().pin, '1234');
+  assert.equal((await queueAiSampleJob(db, ref, { ...business, generationPurpose: 'basic-page' })).ready, true);
+});
+
+test('convertir una muestra enviada en página básica reutiliza el diseño y cambia el propósito del trabajo', async () => {
+  const { db, ref, read } = memoryDb();
+  await ref.update({ schema: { aiPage: { inputHash: aiSampleInputHash(business) } }, aiSampleLastSentHash: aiSampleInputHash(business), aiSampleJob: { state: 'sent' } });
+  const result = await queueAiSampleJob(db, ref, { ...business, generationPurpose: 'basic-page' });
+  assert.equal(result.queued, true);
+  await runAiSampleJob({ db, negocioRef: ref, bucket: {}, generate: async () => assert.fail('Debe reutilizar el diseño'), sendReady: async () => assert.fail('No debe enviar mensajes') });
+  assert.equal(read().aiSampleJob.state, 'completed');
+});
+
+test('fallo de una página básica conserva el diseño anterior sin modificar el asistente de muestras', async () => {
+  const { db, ref, read } = memoryDb();
+  await ref.update({ schema: { aiPage: { inputHash: 'previous', html: '<h1>Anterior</h1>' } } });
+  await queueAiSampleJob(db, ref, { ...business, generationPurpose: 'basic-page' });
+  await ref.update({ leadId: 'lead-1' });
+  await runAiSampleJob({ db, negocioRef: ref, bucket: {}, logger: { warn() {} }, generate: async () => { throw Error('Error de IA'); }, sendReady: async () => assert.fail() });
+  assert.equal(read().aiSampleJob.state, 'failed');
+  assert.equal(read().status, 'Error página básica');
+  assert.equal(read().schema.aiPage.inputHash, 'previous');
+});
+
 test('el trabajo se guarda antes de enviar y una solicitud repetida no genera ni envía otra vez', async () => {
   const { db, ref, read } = memoryDb();
   let generated = 0;

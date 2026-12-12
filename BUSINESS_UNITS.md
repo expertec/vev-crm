@@ -8,10 +8,10 @@ Las configuraciones predeterminadas se leen sin escribir ni migrar contactos exi
 ## Operación
 
 1. Entrar como administrador a **Unidades de negocio** (`/admin/business-units`).
-2. Seleccionar Venbo y completar la información verificada: funciones, precios,
-   condiciones, preguntas frecuentes y reglas para coordinar demostraciones.
+2. Definir con Codex las funciones, precios, condiciones, preguntas frecuentes y
+   acciones de Venbo. Su perfil vive en `services/businessUnitProfiles/venbo.js`.
    El contenido inicial solo afirma que Venbo es un sistema de asistencia ya desarrollado.
-3. Guardar las instrucciones, bienvenida y seguimientos. Una unidad o su agente
+3. Consultar el comportamiento en el panel. Una unidad o su agente
    pueden pausarse independientemente. Las consultas se conservan para atención
    manual; después de reactivar, usar **Reanudar** en los contactos pendientes.
 4. Usar el número principal o seleccionar WhatsApp propio y escanear el QR desde
@@ -20,6 +20,26 @@ Las configuraciones predeterminadas se leen sin escribir ni migrar contactos exi
    atención de un contacto. Esto conserva sus otras oportunidades.
 6. Revisar las oportunidades y cambiar su etapa desde el panel del contacto o la
    administración de la unidad. Una venta de Venbo no marca como comprada la web.
+
+Las instrucciones, conocimiento y mensajes de Venbo se administran desde el código.
+Una configuración antigua guardada en el panel no sustituye el perfil actual; cada
+cambio de perfil invalida las respuestas preparadas con reglas anteriores. Desde
+el panel siguen disponibles la activación, las conexiones y los controles de contactos.
+
+## Audios por unidad
+
+En **Unidades de negocio → Venbo → Audios de Venbo** se puede grabar con micrófono,
+subir un archivo, escucharlo, escribir su transcripción, activar/desactivar y eliminar.
+Se reutiliza la misma interfaz de la biblioteca web y la conversión a OGG/Opus:
+máximo 90 segundos y 8 MB. Los momentos disponibles son bienvenida, conocer la
+empresa, explicar el sistema, beneficios, precios, demostración, confianza y seguimiento.
+
+Las grabaciones de cada unidad viven en `BusinessUnits/<unidad>/audios` y en
+`business-unit-audio/<unidad>/<momento>/`. El agente recibe solo sus grabaciones
+activas y sus transcripciones. El audio sale por el canal de la oportunidad como
+nota de voz, sin repetir su contenido por texto ni reenviar la misma grabación.
+Si se desactiva, elimina o sustituye antes del envío, se usa la respuesta escrita.
+Recordatorios, rechazos y atención humana conservan su respuesta por texto.
 
 El número principal identifica unidades por frases configuradas, identificadores
 de campaña/anuncio o selección explícita. Una consulta nueva sin contexto ofrece

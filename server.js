@@ -1,7 +1,9 @@
 // server.js - COMPLETO CON SISTEMA DE PIN + STRIPE WEBHOOK FIX
 import express from 'express';
+import { registerBusinessUnitAudioRoutes } from './services/businessUnitAudios.js';
 import { createBusinessUnitStore, unitSessionId } from './services/businessUnits.js';
-import { createBusinessUnitAgent } from './services/businessUnitAgent.js';
+import { createBusinessUnitAgent, interpretBusinessUnitTurn } from './services/businessUnitAgent.js';
+import { createVenboDemoInterpreter } from './services/venboDemoAgent.mjs';
 import { createBusinessUnitChannels } from './services/businessUnitChannels.js';
 import { registerBusinessUnitRoutes } from './routes/businessUnitRoutes.js';
 import { downloadMediaMessage } from 'baileys';
@@ -109,6 +111,8 @@ import {
 } from './scheduler.js';
 import { generateCompleteSchema } from './schemaGenerator.js';
 import { AI_SAMPLE_VERSION, samplePageDocument } from './services/aiSampleGenerator.js';
+import { registerBasicPageRoutes } from './services/basicPage.js';
+import { createPresentationContextReader } from './services/presentationContext.js';
 import { queueAiSampleJob, runAiSampleJob, resumeAiSampleJobs, scheduleAiSampleFollowup, controlAiSampleJob } from './services/aiSampleJobs.js';
 import { canGenerateAiSample, readAiSampleUser, isAiSampleAvailable } from './services/aiSampleAccess.js';
 import { buildAiSamplePublicUrl } from './services/sampleUrls.js';
@@ -1311,6 +1315,7 @@ function serializeNegocio(negocioId, negocioData = {}, context = {}) {
     logoURL: String(negocioData.logoURL || negocioData.schema?.brand?.logo || ''),
     photoURLs: Array.isArray(negocioData.photoURLs) ? negocioData.photoURLs : [],
     aiSampleJob: negocioData.aiSampleJob ? {
+      purpose: String(negocioData.aiSampleJob.purpose || 'sample'),
       state: String(negocioData.aiSampleJob.state || ''),
       error: String(negocioData.aiSampleJob.error || ''),
     } : null,
@@ -5549,6 +5554,15 @@ configureOpenAiUsage(db);
 registerSampleProgressRoutes(app, { db, readUser: (req) => readAiSampleUser(req, { admin, db }), generate: queueConversationSample, resume: (leadId, user) => sampleReactivation.activate(leadId, user, { generateWhenReady: false }), cancelSequences: (leadId) => cancelAllSequences(leadId) });
 const prepareSampleLogo = createSampleLogoPreparer({ bucket: admin.storage().bucket() });
 const extractSampleBrief = (params) => extractConversationBrief({ ...params, prepareLogo: prepareSampleLogo });
+registerBasicPageRoutes(app, {
+  db, readUser: (req) => readAiSampleUser(req, { admin, db }),
+  resolveBusiness: resolveNegocioByIdentity, extract: extractSampleBrief,
+  readDocument: createPresentationContextReader({ bucket: admin.storage().bucket() }),
+  createSlug: ensureUniqueSlug,
+  uploadLogo: (base64, slug) => uploadBase64Image({ base64, folder: `web-assets/${slug.toLowerCase()}`, filenamePrefix: 'basic_logo' }),
+  queue: queueAiSampleJob,
+  run: (negocioRef) => runAiSampleJob({ ...aiSampleJobOptions(), negocioRef }),
+});
 registerSamplePackageRoutes(app, { db, bucket: admin.storage().bucket(), readUser: (req) => readAiSampleUser(req, { admin, db }), invalidate: () => loadSampleSalesKnowledge.invalidate() });
 const closingStore = createClosingConfigStore(db);
 const welcomeRecovery = createSampleWelcomeRecovery({ db, store: closingStore, send: sendMessageToLead });
@@ -5576,6 +5590,7 @@ const sampleConversationAgent = createSampleConversationAgent({
 const businessUnitStore = createBusinessUnitStore({ db });
 let businessUnitChannels;
 const businessUnitAgent = createBusinessUnitAgent({ db, store: businessUnitStore,
+  interpret: createVenboDemoInterpreter({ fallback: interpretBusinessUnitTurn }),
   send: input => businessUnitChannels.send(input), sendMedia: input => businessUnitChannels.sendMedia(input), transcribe: createSampleAudioTranscriber({ bucket: admin.storage().bucket() }) });
 businessUnitChannels = createBusinessUnitChannels({ db, store: businessUnitStore, agent: businessUnitAgent,
   sharedSend: sendMessageToLead,
@@ -5600,6 +5615,7 @@ businessUnitChannels = createBusinessUnitChannels({ db, store: businessUnitStore
   },
 });
 setBusinessUnitHandler(businessUnitChannels);
+registerBusinessUnitAudioRoutes(app, { db, bucket: admin.storage().bucket(), store: businessUnitStore, readUser: req => readAiSampleUser(req, { admin, db }) });
 async function maybeSendBusinessUnitMedia(req, leadId, media) {
   if (!leadId) return null;
   const ref = db.collection('leads').doc(String(leadId)), lead = (await ref.get()).data();

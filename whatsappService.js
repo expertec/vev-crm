@@ -1843,6 +1843,7 @@ export async function connectToWhatsApp() {
           let content = '';
           let mediaType = null;
           let mediaUrl = null;
+          let documentDetails = null;
 
           const baseMessage = msg.message || {};
           const inner =
@@ -1877,6 +1878,8 @@ export async function connectToWhatsApp() {
           } else if (inner.documentMessage) {
             mediaType = 'document';
             const { mimetype, fileName: origName } = inner.documentMessage;
+            documentDetails = { fileName: String(origName || 'Documento'), mimeType: String(mimetype || 'application/octet-stream') };
+            content = String(inner.documentMessage.caption || '').trim();
             const buffer = await downloadMediaMessage(msg, 'buffer', {}, { logger: Pino() });
             const ext = path.extname(origName || '') || '';
             const fileRef = bucket.file(`docs/${normNum}-${Date.now()}${ext}`);
@@ -1899,6 +1902,7 @@ export async function connectToWhatsApp() {
             content,
             mediaType,
             mediaUrl,
+            ...(documentDetails || {}),
             ...replyContext,
           };
           if (!hasVisibleMessageContent(parsedMsgData)) {

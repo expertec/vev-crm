@@ -63,7 +63,7 @@ export function createBusinessUnitChannels({ db, store, agent, sharedSend, sessi
     return result;
   }
 
-  async function sendMedia({ leadId, unit, opportunity, media }) {
+  async function sendMedia({ leadId, unit, opportunity, media, manual = true }) {
     if (opportunity.channelId !== 'dedicated') return sharedMediaSend(leadId, media);
     const target = opportunity.channelTarget;
     if (!target || !/@(?:s\.whatsapp\.net|lid)$/.test(target)) throw Error('Falta un destinatario válido para este WhatsApp.');
@@ -73,7 +73,7 @@ export function createBusinessUnitChannels({ db, store, agent, sharedSend, sessi
       ...(kind === 'document' ? { fileName: media.fileName || 'Documento', mimetype: media.mimeType || 'application/pdf' } : {}) };
     const result = await sessionMediaSend(unitSessionId(unit.id), target, content);
     const leadRef = db.collection('leads').doc(leadId);
-    await leadRef.collection('messages').doc(unitMessageId(unit.id, result?.key?.id || randomUUID())).set({ sender: 'business', origin: 'advisor', content: media.caption || '', mediaType: kind,
+    await leadRef.collection('messages').doc(unitMessageId(unit.id, result?.key?.id || randomUUID())).set({ sender: 'business', origin: manual ? 'advisor' : 'automation', content: media.caption || '', mediaType: kind,
       mediaUrl: media.mediaUrl, businessUnitId: unit.id, opportunityId: opportunityId(leadId, unit.id), channelId: 'dedicated', waMessageId: result?.key?.id || '', timestamp: new Date(now()) });
     await leadRef.update({ lastMessage: clean(media.caption || `[${kind}]`, 160), lastMessageAt: new Date(now()), lastOutboundAt: new Date(now()) });
     return result;

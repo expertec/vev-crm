@@ -7,6 +7,7 @@ import { registerBusinessUnitRoutes } from '../routes/businessUnitRoutes.js';
 import { businessUnitDb } from './helpers/businessUnitDb.js';
 import { createSampleConversationContextLoader } from '../services/sampleConversationAgent.js';
 import { readReactivationMessages } from '../services/sampleAgentReactivation.js';
+import { VENBO_PROFILE } from '../services/businessUnitProfiles/venbo.js';
 
 const unit = DEFAULT_BUSINESS_UNITS.find(u => u.id === 'venbo');
 const reply = { action: 'answer', stage: 'qualifying', reply: '¿Cuántas personas trabajan en tu empresa?', facts: { name: 'Ana', company: 'Taller', teamSize: '', need: 'Control de asistencia' } };
@@ -25,6 +26,27 @@ test('configuración admite múltiples unidades, valida horarios y mantiene el m
   await store.save('tercero', { ...unit, name: 'Tercero' }, admin);
   assert.equal((await store.list()).length, 3);
   assert.equal(unitSessionId('venbo'), 'crm-unit-venbo');
+});
+
+test('Venbo toma su comportamiento del código incluso ante una configuración anterior guardada', async () => {
+  const old = { ...unit, revision: 9, channel: 'dedicated', active: false,
+    agent: { ...unit.agent, enabled: false, instructions: 'Instrucciones antiguas del panel', knowledge: 'Precio antiguo' },
+    followup: { enabled: false, hours: [99], message: 'Mensaje antiguo' } };
+  const h = businessUnitDb({ 'BusinessUnits/venbo': old }), store = createBusinessUnitStore({ db: h.db });
+  const current = await store.get('venbo');
+  assert.equal(current.configurationMode, 'code');
+  assert.equal(current.agent.instructions, VENBO_PROFILE.agent.instructions);
+  assert.equal(current.agent.knowledge, VENBO_PROFILE.agent.knowledge);
+  assert.deepEqual(current.followup.hours, VENBO_PROFILE.followup.hours);
+  assert.equal(current.agent.enabled, false); assert.equal(current.followup.enabled, false);
+  assert.equal(current.active, false); assert.equal(current.channel, 'dedicated');
+  const saved = await store.save('venbo', { ...old, active: true, agent: { ...old.agent, enabled: true } }, admin);
+  assert.equal(saved.agent.instructions, VENBO_PROFILE.agent.instructions);
+  assert.equal(saved.agent.enabled, true); assert.equal(saved.active, true);
+  assert.equal(saved.behaviorRevision, current.behaviorRevision);
+  const other = normalizeBusinessUnit({ ...old, agent: { ...old.agent, instructions: 'Reglas de otra unidad' } }, 'otro');
+  assert.equal(other.agent.instructions, 'Reglas de otra unidad');
+  assert.equal(other.configurationMode, undefined);
 });
 
 test('ruteo usa campaña o intención explícita, conserva contexto y pregunta si es ambiguo', () => {
@@ -244,4 +266,36 @@ test('retomar páginas web no incorpora mensajes ni precios del historial de Ven
   assert.equal(context.length, 1); assert.match(context[0].text, /página/);
   const messages = await readReactivationMessages(h.leadRef);
   assert.equal(messages.length, 1); assert.equal(messages[0].businessUnitId, 'web');
+});
+
+test('un cambio de perfil invalida una respuesta preparada con reglas anteriores sin cambiar la revisión del panel', async () => {
+  let calls = 0;
+  const h = fixture({ interpret: async () => { calls++; return reply; } });
+  await h.receive('Venbo');
+  await h.db.collection('BusinessUnitJobs').doc(opportunityId('a', 'venbo')).update({ turn: { ...reply, reply: 'Respuesta anterior' }, turnUnitRevision: '0:perfil-anterior' });
+  await h.tick();
+  assert.equal(calls, 1);
+  assert.equal(h.sends[0].text, reply.reply);
+});
+
+test('el agente usa solo los audios de su unidad y no repite la bienvenida', async () => {
+  const sent = [];
+  const h = fixture({ interpret: async ({ audioOptions }) => { assert.equal(audioOptions.some(a => a.script === 'Audio ajeno'), false); return { ...reply, audioMoment: 'welcome' }; }, sendMedia: async input => sent.push(input) });
+  const path = 'business-unit-audio/venbo/welcome/aabbcc.ogg';
+  await h.db.collection('BusinessUnits').doc('venbo').collection('audios').doc('welcome').set({ enabled: true, script: 'Hola de Venbo', storagePath: path, url: `https://storage.googleapis.com/test/${path}` });
+  await h.db.collection('BusinessUnits').doc('otro').collection('audios').doc('welcome').set({ enabled: true, script: 'Audio ajeno', storagePath: 'business-unit-audio/otro/welcome/aabbcc.ogg' });
+  await h.receive('Hola Venbo'); await h.tick();
+  assert.equal(sent.length, 1); assert.equal(h.sends.length, 0);
+  assert.equal(sent[0].media.ptt, true); assert.equal(sent[0].manual, false);
+  assert.equal(h.read(`BusinessUnitOpportunities/${opportunityId('a', 'venbo')}`).history.at(-1).text, 'Hola de Venbo');
+  await h.receive('Tengo un taller', 'audio-2'); await h.tick();
+  assert.equal(sent.length, 1); assert.equal(h.sends.length, 1);
+});
+
+test('si desactivan el audio durante la interpretación responde por texto', async () => {
+  const h = fixture({ interpret: async () => { await audioRef.update({ enabled: false }); return { ...reply, audioMoment: 'product' }; }, sendMedia: async () => assert.fail('No debe enviar un audio desactivado') });
+  const audioRef = h.db.collection('BusinessUnits').doc('venbo').collection('audios').doc('product');
+  await audioRef.set({ enabled: true, script: 'Explicación', storagePath: 'business-unit-audio/venbo/product/aabbcc.ogg', url: 'https://storage.googleapis.com/test/audio.ogg' });
+  await h.receive('¿Qué es Venbo?'); await h.tick();
+  assert.equal(h.sends.length, 1); assert.equal(h.sends[0].text, reply.reply);
 });

@@ -46,18 +46,25 @@ export async function queueAiSampleJob(db, negocioRef, data) {
   }
   const input = normalizeAiSampleInput({ ...data, videoURLs: [...videoURLs, ...(data.videoURLs || [])] });
   const inputHash = aiSampleInputHash(input);
+  const purpose = data.generationPurpose === 'basic-page' ? 'basic-page' : 'sample';
   return db.runTransaction(async (tx) => {
     const current = (await tx.get(negocioRef)).data() || {};
     const job = current.aiSampleJob || {};
+    if (purpose === 'basic-page' && ['queued', 'running', 'sending', 'paused'].includes(job.state) && job.purpose !== purpose) {
+      throw Object.assign(Error('Ya hay una generación de muestra pendiente para este negocio.'), { status: 409 });
+    }
     if (['queued', 'running', 'sending'].includes(job.state)) return { queued: true, duplicate: true };
-    if ((job.state === 'sent' || current.aiSampleLastSentHash === inputHash) && current.schema?.aiPage?.inputHash === inputHash) {
+    if (purpose === 'basic-page' && job.purpose === purpose && job.state === 'completed' && current.schema?.aiPage?.inputHash === inputHash) {
+      return { queued: false, duplicate: true, ready: true };
+    }
+    if (purpose !== 'basic-page' && (job.state === 'sent' || current.aiSampleLastSentHash === inputHash) && current.schema?.aiPage?.inputHash === inputHash) {
       tx.update(negocioRef, { status: 'Web enviada', 'aiSampleJob.state': 'sent' });
       return { queued: false, duplicate: true, ready: true };
     }
     tx.set(negocioRef, {
       ...data,
-      aiSampleJob: { id: randomUUID(), state: 'queued', input, inputHash, reviewBeforeSend: data.reviewBeforeSend === true, requestedAt: new Date(), error: '' },
-      status: 'Muestra IA pendiente', updatedAt: new Date(),
+      aiSampleJob: { id: randomUUID(), state: 'queued', purpose, input, inputHash, reviewBeforeSend: data.reviewBeforeSend === true, requestedAt: new Date(), error: '' },
+      status: purpose === 'basic-page' ? 'Página básica pendiente' : 'Muestra IA pendiente', updatedAt: new Date(),
     }, { merge: true });
     return { queued: true, duplicate: false };
   });
@@ -71,7 +78,7 @@ export async function runAiSampleJob({ db, negocioRef, bucket, sendReady, genera
     claimed = await db.runTransaction(async (tx) => {
       const data = (await tx.get(negocioRef)).data() || {};
       if (data.aiSampleJob?.state !== 'queued') return null;
-      tx.update(negocioRef, { 'aiSampleJob.state': 'running', 'aiSampleJob.startedAt': new Date(), 'aiSampleJob.leaseUntil': new Date(Date.now() + LEASE_MS), status: 'Generando muestra IA' });
+      tx.update(negocioRef, { 'aiSampleJob.state': 'running', 'aiSampleJob.startedAt': new Date(), 'aiSampleJob.leaseUntil': new Date(Date.now() + LEASE_MS), status: data.aiSampleJob.purpose === 'basic-page' ? 'Generando página básica' : 'Generando muestra IA' });
       return data;
     });
     if (!claimed) return;
@@ -93,6 +100,12 @@ export async function runAiSampleJob({ db, negocioRef, bucket, sendReady, genera
       const latest = (await tx.get(negocioRef)).data() || {};
       const job = latest.aiSampleJob || {};
       if (job.id !== jobId || !['running', 'paused'].includes(job.state)) return false;
+      if (job.purpose === 'basic-page') {
+        tx.update(negocioRef, { schema, designVersion: AI_SAMPLE_VERSION, status: 'Página básica lista',
+          processedAt: new Date(), lastGeneratedAt: new Date(), updatedAt: new Date(),
+          'aiSampleJob.state': 'completed', 'aiSampleJob.finishedAt': new Date(), 'aiSampleJob.error': '', aiSampleDraft: null });
+        return false;
+      }
       const state = job.state === 'paused' ? 'paused' : job.reviewBeforeSend ? 'ready' : 'running';
       tx.update(negocioRef, {
         schema, designVersion: AI_SAMPLE_VERSION,
@@ -103,7 +116,7 @@ export async function runAiSampleJob({ db, negocioRef, bucket, sendReady, genera
       return state === 'running';
     });
     if (!delivery) {
-      if (claimed.leadId) await db.runTransaction(async (tx) => {
+      if (claimed.leadId && claimed.aiSampleJob.purpose !== 'basic-page') await db.runTransaction(async (tx) => {
         const leadRef = db.collection('leads').doc(claimed.leadId);
         const lead = (await tx.get(leadRef)).data() || {};
         const job = ((await tx.get(negocioRef)).data() || {}).aiSampleJob || {};
@@ -137,11 +150,11 @@ export async function runAiSampleJob({ db, negocioRef, bucket, sendReady, genera
       if (!['running', 'sending'].includes(current.aiSampleJob?.state)) return false;
       tx.update(negocioRef, {
         'aiSampleJob.state': 'failed', 'aiSampleJob.error': String(error?.message || error).slice(0, 500),
-        'aiSampleJob.finishedAt': new Date(), status: 'Error muestra IA',
+        'aiSampleJob.finishedAt': new Date(), status: claimed.aiSampleJob.purpose === 'basic-page' ? 'Error página básica' : 'Error muestra IA',
       });
       return true;
     }).catch(() => false);
-    if (failed && claimed?.leadId) await syncAiSampleFailure(db, db.collection('leads').doc(claimed.leadId), negocioRef.id)
+    if (failed && claimed?.leadId && claimed.aiSampleJob.purpose !== 'basic-page') await syncAiSampleFailure(db, db.collection('leads').doc(claimed.leadId), negocioRef.id)
       .catch((syncError) => logger.warn('[ai-sample] estado del contacto pendiente:', syncError.message));
   } finally {
     runningJobs.delete(negocioRef.id);
@@ -159,11 +172,11 @@ export async function resumeAiSampleJobs(options) {
       const current = (await tx.get(doc.ref)).data() || {};
       const lease = current.aiSampleJob?.leaseUntil;
       if (['running', 'sending'].includes(current.aiSampleJob?.state) && (lease?.toMillis?.() || new Date(lease || 0).getTime()) < Date.now()) {
-        tx.update(doc.ref, { 'aiSampleJob.state': 'failed', 'aiSampleJob.error': 'La generación se interrumpió. Puedes reintentar desde el CRM.', status: 'Error muestra IA' });
+        tx.update(doc.ref, { 'aiSampleJob.state': 'failed', 'aiSampleJob.error': 'La generación se interrumpió. Puedes reintentar desde el CRM.', status: current.aiSampleJob.purpose === 'basic-page' ? 'Error página básica' : 'Error muestra IA' });
       }
     });
     const leadId = doc.data().leadId;
-    if (leadId && expires && expires < Date.now()) await syncAiSampleFailure(options.db, options.db.collection('leads').doc(leadId), doc.id)
+    if (leadId && doc.data().aiSampleJob?.purpose !== 'basic-page' && expires && expires < Date.now()) await syncAiSampleFailure(options.db, options.db.collection('leads').doc(leadId), doc.id)
       .catch((error) => (options.logger || console).warn('[ai-sample] estado del contacto pendiente:', error.message));
   }
 }
@@ -176,6 +189,7 @@ export async function controlAiSampleJob({ db, negocioRef, leadRef, action }) {
     const business = (await tx.get(negocioRef)).data() || {};
     if (business.leadId !== leadRef.id) throw Object.assign(Error('La muestra no pertenece a este contacto.'), { status: 403 });
     const job = business.aiSampleJob || {};
+    if (job.purpose === 'basic-page') throw Object.assign(Error('Administra esta página desde Generar página básica.'), { status: 409 });
     if (job.state === 'sending') throw Object.assign(Error('El envío ya comenzó. Espera a que termine antes de modificar la muestra.'), { status: 409 });
     if (action === 'send' && (job.state !== 'ready' && job.state !== 'paused' || business.schema?.aiPage?.inputHash !== job.inputHash)) throw Object.assign(Error('La muestra todavía no está lista para enviar.'), { status: 409 });
     if (action === 'retry' && (job.state !== 'failed' || !job.input || !job.inputHash)) throw Object.assign(Error('No hay una solicitud fallida para reintentar.'), { status: 409 });
