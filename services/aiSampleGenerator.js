@@ -74,7 +74,11 @@ export async function requestSampleOpenAI(resource, body, { fetchImpl = fetch, t
     signal: AbortSignal.timeout(timeoutMs),
   });
   const result = await response.json();
-  await recordUsage({ resource, model: body.model, purpose: body.text?.format?.name || resource.replace('/', '_'), context: usageContext, usage: result.usage, requestId: result.id || response.headers?.get?.('x-request-id') || '', status: response.status || 200, durationMs: Date.now() - startedAt, imageCount: (body.input || []).flatMap((item) => item.content || []).filter((item) => item.type === 'input_image').length || (resource.startsWith('images/') ? Number(body.n || 1) : 0) });
+  // Responses accepts plain text as well as message arrays.
+  const imageCount = (Array.isArray(body.input) ? body.input : [])
+    .flatMap((item) => Array.isArray(item?.content) ? item.content : [])
+    .filter((item) => item?.type === 'input_image').length;
+  await recordUsage({ resource, model: body.model, purpose: body.text?.format?.name || resource.replace('/', '_'), context: usageContext, usage: result.usage, requestId: result.id || response.headers?.get?.('x-request-id') || '', status: response.status || 200, durationMs: Date.now() - startedAt, imageCount: imageCount || (resource.startsWith('images/') ? Number(body.n || 1) : 0) });
   if (!response.ok) {
     const failure = new Error(clean(result?.error?.message || `OpenAI: HTTP ${response.status}`, 500));
     failure.code = result?.error?.code || '';

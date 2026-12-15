@@ -1,8 +1,45 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { WEBSITE_CAMPAIGN, WEBSITE_WELCOME, buildWebsiteSalesTurn, extractWebsiteSalesTurn } from '../services/websiteSalesConversation.js';
+import { isReturningWebsiteCampaign } from '../utils/websiteCampaignContext.js';
 
 const turn = (sales, decision = {}, extra = {}) => buildWebsiteSalesTurn({ agent: { version: 'v1', sales, history: [{ role: 'assistant', text: WEBSITE_WELCOME }], ...extra }, decision, images: [], batchKey: 'batch' });
+
+test('reconoce ambos saludos de campaña solo si ya hubo atención del negocio', () => {
+  for (const text of ['¡Hola! Quiero más información de la oferta de pagina web.', 'Hola, tengo un negocio y quiero información sobre la página web de $990 al año.']) {
+    assert.equal(isReturningWebsiteCampaign({ text }), false);
+    assert.equal(isReturningWebsiteCampaign({ text, history: [{ role: 'customer', text }] }), false);
+    assert.equal(isReturningWebsiteCampaign({ text, history: [{ role: 'assistant', text: 'Cuéntame de tu negocio' }] }), true);
+    assert.equal(isReturningWebsiteCampaign({ text, conversationContext: [{ role: 'business', text: 'Audio anterior', mediaType: 'audio' }] }), true);
+  }
+  assert.equal(isReturningWebsiteCampaign({ text: 'Mi negocio es una florería', history: [{ role: 'assistant', text: WEBSITE_WELCOME }] }), false);
+});
+
+test('contacto que vuelve recibe reconocimiento y solo preguntas pendientes sin audio de presentación', () => {
+  const build = sales => buildWebsiteSalesTurn({ agent: { sales }, decision: {}, images: [], batchKey: 'return', returningCampaign: true,
+    audioOptions: [{ moment: 'welcome', script: WEBSITE_WELCOME }] });
+  const unknown = build({});
+  assert.match(unknown.reply, /ya habíamos platicado.*página web.*Con quién/s);
+  assert.doesNotMatch(unknown.reply, /Mi nombre es Sergio/);
+  assert.equal(unknown.audioMoment, '');
+  const known = build({ contactName: 'Ana', activity: 'Florería' });
+  assert.match(known.reply, /Qué tal, Ana.*ya habíamos platicado.*Para qué/s);
+  assert.doesNotMatch(known.reply, /Con quién|a qué se dedica/i);
+  const examples = build({ contactName: 'Ana', activity: 'Florería', objective: 'Catálogo' });
+  assert.match(examples.reply, /ya habíamos platicado/);
+  assert.equal(examples.messages.length, 1);
+  assert.deepEqual(build(examples.sales).messages, []);
+});
+
+test('continuidad de campaña llega al modelo con los datos anteriores', async () => {
+  await extractWebsiteSalesTurn({ sales: { contactName: 'Ana', activity: 'Florería' }, returningCampaign: true }, async (_resource, body) => {
+    const input = JSON.parse(body.input[0].content[0].text);
+    assert.equal(input.returningCampaign, true);
+    assert.equal(input.sales.activity, 'Florería');
+    assert.match(body.instructions, /pregunta solo lo que falte/);
+    return { output_text: '{}' };
+  });
+});
 
 test('oportunidad de muestra se aplica a cualquier negocio conocido que ya revisó ejemplos', () => {
   for (const activity of ['Carrocerías y remolques', 'Florería', 'Despacho contable', 'Tienda de aceites']) {

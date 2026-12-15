@@ -7,6 +7,17 @@ import { WEBSITE_SALES_MODE } from '../services/websiteSalesConversation.js';
 const user = { uid: 'admin', role: 'admin' };
 const complete = () => normalizeConversationBrief({ companyName: 'Taller Norte', activity: 'Mecánica', objective: 'Más clientes', offerings: ['Afinación'], customers: 'Automovilistas', differentiators: 'No definidos', serviceArea: 'Mante', logoChoice: 'none', colorPreference: 'Verde', photosChoice: 'none' });
 
+test('reactivar al contacto que volvió de campaña reconoce el intercambio anterior', async () => {
+  const preview = await buildReactivationPreview({
+    lead: { sampleAgent: { mode: WEBSITE_SALES_MODE } },
+    messages: [{ sender: 'lead', content: 'Hola' }, { sender: 'business', content: 'Cuéntame de tu negocio' },
+      { sender: 'lead', content: '¡Hola! Quiero más información de la oferta de pagina web.' }],
+    extractSales: async ({ returningCampaign }) => { assert.equal(returningCampaign, true); return { reply: '' }; },
+  });
+  assert.match(preview.reply, /ya habíamos platicado.*Con quién/s);
+  assert.doesNotMatch(preview.reply, /Mi nombre es Sergio/);
+});
+
 test('el ok de César continúa el pedido de logo sin anunciar que el agente se reactivó', async () => {
   const brief = normalizeConversationBrief({ ...complete(), companyName: 'Comercializadora Prokleen', logoChoice: 'pending' });
   const messages = [{ sender: 'business', content: '¿Tienes logo de Prokleen? Puedes enviarlo junto con fotos de los productos.' }, { sender: 'lead', content: 'Ok' }];

@@ -86,6 +86,29 @@ test('César retoma una campaña antigua: primero ejemplos, luego invitación y 
   assert.deepEqual(s.errors, []);
 });
 
+test('Cadete vuelve desde campaña: reconoce la conversación antigua sin reiniciar la presentación', async () => {
+  const s = setup(async () => assert.fail('No debe iniciar el cuestionario de muestra'), undefined, {
+    resolveLegacyMode: async () => WEBSITE_SALES_MODE,
+    extractSales: async input => {
+      assert.equal(input.returningCampaign, true);
+      assert.equal(input.recoveringLegacy, true);
+      return { reply: '' };
+    },
+    loadAudioOptions: async () => [{ moment: 'welcome', script: WEBSITE_WELCOME }],
+  });
+  await s.leadRef.update({ 'sampleAgent.source': 'campaign_context', 'sampleAgent.history': [
+    { role: 'customer', text: 'Hola, tengo un negocio y quiero información sobre la página web de $990 al año.' },
+    { role: 'assistant', text: 'Hola, te saluda Sergio de Negocios Web. Voy a ayudarte con la muestra de tu página web.' },
+  ] });
+  await s.receive('¡Hola! Quiero más información de la oferta de pagina web.', 'cadete-return');
+  assert.equal(s.replies.length, 1);
+  assert.match(s.replies[0], /ya habíamos platicado.*página web.*Con quién/s);
+  assert.doesNotMatch(s.replies[0], /Mi nombre es Sergio|logo|fotos/);
+  assert.equal((await s.leadRef.get()).data().sampleAgent.mode, WEBSITE_SALES_MODE);
+  assert.equal(s.jobs.length, 0);
+  assert.deepEqual(s.errors, []);
+});
+
 test('muestra antigua aceptada explícitamente continúa su brief y no vuelve a ventas', async () => {
   const s = setup(async ({ brief }) => ({ brief: normalizeConversationBrief(brief), action: 'ask', reply: '¿Tienes logo de tu negocio?' }), undefined, {
     resolveLegacyMode: async () => 'sample_brief',

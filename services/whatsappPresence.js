@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { currentMessageOrigin } from './hybridConversation.js';
 
 export function outgoingPresence(content = {}) {
   if (content.audio) return 'recording';
@@ -21,10 +22,13 @@ export function outgoingPresenceDelay(content = {}) {
   return Math.min(14000, Math.max(1000, 700 + Array.from(text).length * 35));
 }
 
-export function attachWhatsAppPresence(socket, withPresence, { prepareAudio = async content => content } = {}) {
+export function attachWhatsAppPresence(socket, withPresence, { prepareAudio = async content => content, isManual = () => currentMessageOrigin() === 'advisor' } = {}) {
   if (socket[decorated]) return socket;
   const send = socket.sendMessage.bind(socket);
   socket.sendMessage = (jid, content, options) => {
+    // The advisor already typed/recorded in the browser. Do not simulate it again,
+    // download audio for timing metadata, or wait on optional presence updates.
+    if (isManual()) return send(jid, content, options);
     const type = outgoingPresence(content);
     const deliver = async () => {
       let prepared = content;
@@ -55,6 +59,7 @@ export function createWhatsAppPresence({ getSocket, sleep = delay, refreshMs = 4
   }
   const state = chat => [...chat.operations.values()].includes('recording') ? 'recording' : 'composing';
   return async function withPresence(jid, type, work, { minimumMs = 0 } = {}) {
+    if (currentMessageOrigin() === 'advisor') return work();
     const socket = getSocket();
     if (!socket?.sendPresenceUpdate || !jid || !['composing', 'recording'].includes(type)) return work();
     let chat = chats.get(jid);

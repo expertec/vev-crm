@@ -2,6 +2,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay, setImmediate as nextTick } from 'node:timers/promises';
 import { attachWhatsAppPresence, createWhatsAppPresence, outgoingPresence, outgoingPresenceDelay } from '../services/whatsappPresence.js';
+import { asAdvisorMessage } from '../services/hybridConversation.js';
+
+test('el asesor envía texto y audio sin simulación, esperas ni preparación adicional de metadatos', async () => {
+  const events = [];
+  const socket = {
+    sendPresenceUpdate: async () => { throw Error('No debe esperar presencia'); },
+    sendMessage: async (jid, content) => { events.push(content); return { key: { id: 'manual' } }; },
+  };
+  const presence = createWhatsAppPresence({ getSocket: () => socket, sleep: async () => { throw Error('No debe simular escritura'); } });
+  attachWhatsAppPresence(socket, presence, { prepareAudio: async () => { throw Error('No debe descargar para medir'); } });
+  const audio = { audio: { url: 'voice.ogg' }, seconds: 120 };
+  const result = await asAdvisorMessage(() => presence('client', 'recording', () => socket.sendMessage('client', audio)));
+  await asAdvisorMessage(() => socket.sendMessage('client', { text: 'a'.repeat(1000) }));
+  assert.equal(result.key.id, 'manual');
+  assert.equal(events[0], audio);
+  assert.equal(events.length, 2);
+});
 
 function setup(options = {}) {
   const events = [];

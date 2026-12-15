@@ -6,7 +6,7 @@ import { DEFAULT_SAMPLE_MODEL, publicImageUrl, requestSampleOpenAI } from './aiS
 import { SAMPLE_CAMPAIGN_OFFER } from './sampleSalesKnowledge.js';
 import { SAMPLE_AUDIO_MOMENTS } from './sampleAgentAudioLibrary.js';
 import { compactSampleContext, sampleVisionIndexes, mergeSampleImages, canDeferExtraSamplePhotos, deferExtraSamplePhotos, recoverSampleVisionCache } from './sampleAgentContext.js';
-import { isWebsiteCampaignIntro } from '../utils/websiteCampaignContext.js';
+import { isWebsiteCampaignIntro, isReturningWebsiteCampaign } from '../utils/websiteCampaignContext.js';
 import { WEBSITE_SALES_MODE, buildWebsiteSalesTurn, extractWebsiteSalesTurn } from './websiteSalesConversation.js';
 import { COMMERCIAL_TONE_INSTRUCTIONS, COMPANY_TRUST_INSTRUCTIONS, CONVERSATION_CONTINUITY_INSTRUCTIONS, RESUME_CONTEXT_INSTRUCTIONS } from './commercialTone.js';
 import { needsWebsiteSalesRouting, resolveLegacyWebsiteMode, recoverWebsiteSales } from './websiteConversationRouting.js';
@@ -342,7 +342,8 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
         } else if (agent.mode === WEBSITE_SALES_MODE) {
           try { audioOptions = (await loadAudioOptions()).filter(audio => !agent.audioMomentsSent?.includes(audio.moment)); }
           catch (error) { logger.warn('[website-sales] biblioteca de audios:', error.message); }
-          const campaignGreetingOnly = !agent.history?.length && !agent.sales?.contactName && !agent.sales?.activity
+          const returningCampaign = isReturningWebsiteCampaign({ text, history: agent.history || [], conversationContext });
+          const campaignGreetingOnly = !returningCampaign && !agent.history?.length && !agent.sales?.contactName && !agent.sales?.activity
             && !agent.brief?.companyName && !agent.brief?.activity && !images.length && !failedAudio
             && !conversationContext.some(item => item.outsideAgent)
             && entries.every(item => item.mediaType === 'text' && isWebsiteCampaignIntro(item.content));
@@ -354,8 +355,8 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
             : /\b(?:no me (?:escribas|env[ií]es)|cancelar|cancela|detente|pausa)\b/i.test(text)
             ? { stop: true }
             : /hablar con (?:una persona|un humano|un asesor)/i.test(text) ? { needsHuman: true, handoffReason: 'explicit_human' }
-            : await extractSales({ sales: agent.sales || {}, history: agent.history || [], conversationContext, text, failedAudio, recoveringLegacy: routedMode === WEBSITE_SALES_MODE });
-          turn = buildWebsiteSalesTurn({ agent, decision, images, batchKey, audioOptions, conversationContext });
+            : await extractSales({ sales: agent.sales || {}, history: agent.history || [], conversationContext, text, failedAudio, recoveringLegacy: routedMode === WEBSITE_SALES_MODE, returningCampaign });
+          turn = buildWebsiteSalesTurn({ agent, decision, images, batchKey, audioOptions, conversationContext, returningCampaign });
           if (turn.action === 'start_sample') {
             const brief = normalizeConversationBrief(turn.brief, images);
             const missing = missingBriefQuestion(brief);

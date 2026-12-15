@@ -1,0 +1,182 @@
+import { Readable } from 'node:stream';
+import { WebSocketServer } from 'ws';
+
+// One operator owns the audio bridge. Tokens travel in the first frame, never URLs.
+export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess, resolveTarget, loadVoip = () => import('baileys-voip'), loadRelay = () => import('node-datachannel'), enabled = () => process.env.WA_CALLS_ENABLED !== 'false', setupTimeoutMs = 45000 }) {
+  let manager, managerSocket, owner = null;
+  let pendingManager;
+  async function getManager() {
+    if (!enabled()) throw Error('Las llamadas están desactivadas en este servidor.');
+    const socket = getSocket();
+    if (!socket) throw Error('WhatsApp está desconectado.');
+    if (manager && managerSocket === socket) return manager;
+    if (pendingManager) return pendingManager;
+    pendingManager = (async () => {
+      await manager?.destroy();
+      manager = null;
+      const api = await loadVoip();
+      // Detect missing native relay binaries before accepting a call.
+      await loadRelay();
+      if (socket !== getSocket()) throw Error('La sesión de WhatsApp cambió. Intenta de nuevo.');
+      manager = api.createCallManager(socket);
+      managerSocket = socket;
+      return manager;
+    })();
+    try { return await pendingManager; } finally { pendingManager = null; }
+  }
+
+  async function capability() {
+    try { await getManager(); return { available: true }; }
+    catch (error) { return { available: false, reason: error.message }; }
+  }
+
+  function connectClient(ws) {
+    let authenticated = false, starting = false, closed = false, call, player, resource, receiver, timeout;
+    let user;
+    const send = value => { if (ws.readyState === 1) ws.send(JSON.stringify(value)); };
+    const authTimer = setTimeout(() => ws.close(1008, 'Autenticación requerida'), 10000);
+    authTimer.unref?.();
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      clearTimeout(authTimer);
+      clearTimeout(timeout);
+      receiver?.destroy();
+      player?.stop();
+      resource?.destroy();
+      if (call && call.state.status !== 'ended') Promise.resolve().then(() => call.hangup()).catch(() => {});
+      // A pending place() still owns the reservation until it settles.
+      if (!starting && owner === ws) owner = null;
+    };
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+    ws.on('message', async (data, binary) => {
+      try {
+        if (closed) return;
+        if (binary) {
+          if (authenticated && owner === ws && resource && data.length <= 16384 && data.length % 2 === 0) resource.pushPcm(data);
+          return;
+        }
+        const command = JSON.parse(String(data));
+        if (!authenticated) {
+          if (starting || command.type !== 'auth') return ws.close(1008, 'Autenticación requerida');
+          starting = true;
+          try {
+            user = await readUser({ headers: { authorization: `Bearer ${String(command.token || '')}` } });
+            if (closed) return;
+            if (!user || user.active === false || !['admin', 'superadmin', 'salesagent'].includes(String(user.role).toLowerCase().replace(/_/g, ''))) return ws.close(1008, 'Sin acceso');
+            authenticated = true;
+            clearTimeout(authTimer);
+            send({ type: 'ready' });
+          } finally { starting = false; }
+          return;
+        }
+        if (command.type === 'hangup') {
+          cleanup();
+          send({ type: 'state', status: 'ended' });
+          ws.close();
+          return;
+        }
+        if (command.type === 'mute' && owner === ws) { call?.setMuted(Boolean(command.muted)); return; }
+        if (command.type !== 'place' || starting || call) return;
+        if (owner) throw Error('Ya hay una llamada en curso.');
+        const leadId = String(command.leadId || '');
+        if (!leadId || leadId.includes('/') || leadId.length > 200) throw Error('Lead inválido.');
+        // Reserve before awaits so two operators cannot dial at the same time.
+        owner = ws;
+        starting = true;
+        try {
+          const lead = await readLead(leadId);
+          if (!lead || !canAccess(user, lead)) throw Error('No tienes acceso a este lead.');
+          const jid = await resolveTarget(leadId);
+          const calls = await getManager();
+          const api = await loadVoip();
+          if (closed) return;
+          class Microphone extends api.AudioResource {
+            frames = []; pending = Buffer.alloc(0);
+            constructor() { super(new Readable({ read() {} }), { metadata: undefined }); }
+            get ended() { return false; }
+            get readable() { return true; }
+            pushPcm(bytes) {
+              const joined = Buffer.concat([this.pending, bytes]);
+              const frameBytes = api.FRAME_SAMPLES * 2;
+              let offset = 0;
+              for (; offset + frameBytes <= joined.length; offset += frameBytes) {
+                const frame = new Int16Array(api.FRAME_SAMPLES);
+                for (let i = 0; i < frame.length; i++) frame[i] = joined.readInt16LE(offset + i * 2);
+                this.frames.push(frame);
+              }
+              this.pending = Buffer.from(joined.subarray(offset));
+              if (this.frames.length > 5) this.frames.splice(0, this.frames.length - 5);
+            }
+            read() { return this.frames.shift() || new Int16Array(api.FRAME_SAMPLES); }
+          }
+          resource = new Microphone();
+          player = api.createAudioPlayer();
+          player.on('error', error => { send({ type: 'error', message: error.message }); cleanup(); ws.close(); });
+          player.play(resource);
+          send({ type: 'state', status: 'offering' });
+          // Also bound setup if the engine never returns a Call.
+          timeout = setTimeout(() => { send({ type: 'error', message: 'La llamada no respondió a tiempo.' }); cleanup(); ws.close(); }, setupTimeoutMs);
+          call = await calls.place(jid);
+          if (closed) { await call.hangup(); return; }
+          call.subscribe(player);
+          let receiverPeer;
+          const attachReceiver = () => {
+            if (receiver && receiverPeer === call.peer) return;
+            receiverPeer = call.peer;
+            receiver?.destroy();
+            receiver = call.receiver.subscribe(call.peer);
+            receiver.on('error', () => {});
+            receiver.on('data', chunk => {
+              if (ws.readyState === 1 && ws.bufferedAmount < 64000) ws.send(chunk, { binary: true });
+            });
+          };
+          attachReceiver();
+          const state = () => {
+            send({ type: 'state', status: call.state.status, endReason: call.state.endReason });
+            if (call.state.status === 'active') { clearTimeout(timeout); attachReceiver(); }
+            if (call.state.status === 'ended') { cleanup(); ws.close(); }
+          };
+          call.on('stateChange', state);
+          call.on('error', error => { send({ type: 'error', message: error.message }); cleanup(); ws.close(); });
+          state();
+        } finally {
+          starting = false;
+          if ((closed || !call) && owner === ws) owner = null;
+        }
+      } catch (error) {
+        send({ type: 'error', message: error.message || 'No se pudo iniciar la llamada.' });
+        cleanup();
+        ws.close();
+      }
+    });
+    return cleanup;
+  }
+  return { capability, connectClient };
+}
+
+export function registerWhatsAppCalls({ app, server, ...dependencies }) {
+  const caller = createWhatsAppCaller(dependencies);
+  app.get('/api/whatsapp/calls/status', async (req, res) => {
+    const user = await dependencies.readUser(req);
+    if (!user || user.active === false || !['admin', 'superadmin', 'salesagent'].includes(String(user.role).toLowerCase().replace(/_/g, ''))) return res.status(401).json({ error: 'Sin acceso.' });
+    res.json(await caller.capability());
+  });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 32768, perMessageDeflate: false });
+  server.on('upgrade', (req, socket, head) => {
+    if (req.url?.split('?')[0] !== '/api/whatsapp/calls/stream') return;
+    wss.handleUpgrade(req, socket, head, ws => {
+      let alive = true;
+      ws.on('pong', () => { alive = true; });
+      const heartbeat = setInterval(() => {
+        if (!alive) return ws.terminate();
+        alive = false; ws.ping();
+      }, 15000);
+      heartbeat.unref?.();
+      ws.on('close', () => clearInterval(heartbeat));
+      caller.connectClient(ws);
+    });
+  });
+  return caller;
+}

@@ -53,6 +53,8 @@ export async function buildReactivationPreview({ lead, messages, transcribe, ext
   let images = [...(lead.sampleAgent?.images || [])];
   const inbound = messages.filter((message) => message.sender === 'lead');
   const returningCampaign = inbound.length > 1 && isWebsiteCampaignIntro(inbound.at(-1)?.content);
+  const returningCampaignReply = returningCampaign && messages.at(-1)?.sender === 'lead'
+    && messages.slice(0, -1).some(message => message.sender === 'business');
   const history = [];
   let audioCount = 0;
   const recentBusinessAudios = new Set(messages.filter(m => m.sender === 'business' && ['audio', 'audio_ptt', 'ptt'].includes(m.mediaType)).slice(-8));
@@ -82,7 +84,7 @@ export async function buildReactivationPreview({ lead, messages, transcribe, ext
     : needsWebsiteSalesRouting(lead) ? await resolveLegacyMode({ history, conversationContext, text: '', reactivation: true }) : '';
   if (routedMode === WEBSITE_SALES_MODE) {
     const sales = recoverWebsiteSales(lead, history);
-    const decision = await extractSales({ sales, history, conversationContext, text: '', reactivation: true });
+    const decision = await extractSales({ sales, history, conversationContext, text: '', reactivation: true, returningCampaign: returningCampaignReply });
     if (decision.stop) throw error('El historial indica que no debemos reactivar este contacto.');
     if (decision.nextStep === 'accept_sample' && !decision.needsHuman && !returningCampaign
       && await resolveLegacyMode({ history, conversationContext, text: '', reactivation: true }) === 'sample_brief') {
@@ -96,7 +98,7 @@ export async function buildReactivationPreview({ lead, messages, transcribe, ext
     }
     // An unrelated or obsolete historical yes must not authorize a new sample or charge.
     if (decision.nextStep === 'accept_sample') { decision.nextStep = 'none'; decision.reply = '¿Te gustaría que preparemos una muestra gratuita de tu página?'; }
-    const turn = buildWebsiteSalesTurn({ agent: { ...lead.sampleAgent, history, sales }, decision, images, conversationContext, batchKey: 'reactivation' });
+    const turn = buildWebsiteSalesTurn({ agent: { ...lead.sampleAgent, history, sales }, decision, images, conversationContext, batchKey: 'reactivation', returningCampaign: returningCampaignReply });
     if (turn.action === 'handoff') throw error('Este contacto requiere tu revisión antes de retomar la automatización.');
     if (decision.resumeShouldReply === false) {
       const recoveredSales = { ...sales };

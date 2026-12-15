@@ -3052,7 +3052,19 @@ export async function sendMessageToLead(phoneOrJid, messageContent, options = {}
       num,
     });
   }
-  return { success: true };
+  return { success: true, waMessageId: sent?.key?.id || '', leadId };
+}
+
+export async function resolveLeadCallTarget(leadId) {
+  const resolved = await resolveLeadAndTarget(leadId);
+  assertBusinessUnitSender(resolved.leadData);
+  if (!resolved.targetJid || !/@(s\.whatsapp\.net|lid)$/.test(resolved.targetJid)) {
+    throw new Error('No se pudo resolver un destino seguro para la llamada.');
+  }
+  if (resolved.leadData?.activeBusinessUnitChannelId === 'dedicated') {
+    throw new Error('Las llamadas requieren la sesión principal de WhatsApp.');
+  }
+  return resolved.targetJid;
 }
 
 export async function sendImageToLead(phoneOrJid, imageUrl, caption = '') {
@@ -3162,7 +3174,7 @@ export async function sendImageToLead(phoneOrJid, imageUrl, caption = '') {
     });
   }
 
-  return { success: true };
+  return { success: true, waMessageId: sent?.key?.id || '', leadId };
 }
 
 export async function sendMediaUrlToLead(phoneOrJid, {
@@ -3322,7 +3334,7 @@ export async function sendMediaUrlToLead(phoneOrJid, {
     });
   }
 
-  return { success: true };
+  return { success: true, waMessageId: sent?.key?.id || '', leadId };
 }
 
 export async function sendAudioUrlToLead(phoneOrJid, audioUrl, {

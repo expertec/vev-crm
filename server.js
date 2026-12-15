@@ -1,5 +1,7 @@
 // server.js - COMPLETO CON SISTEMA DE PIN + STRIPE WEBHOOK FIX
 import express from 'express';
+import { createServer } from 'node:http';
+import { registerWhatsAppCalls } from './services/whatsappCalls.js';
 import { registerBusinessUnitAudioRoutes } from './services/businessUnitAudios.js';
 import { createBusinessUnitStore, unitSessionId } from './services/businessUnits.js';
 import { createBusinessUnitAgent, interpretBusinessUnitTurn } from './services/businessUnitAgent.js';
@@ -69,6 +71,7 @@ import {
   getConnectionStatus,
   getLastConnectionError,
   getWhatsAppSock,
+  resolveLeadCallTarget,
   logoutWhatsAppSession,
   sendMessageToLead,
   sendImageToLead,
@@ -8219,6 +8222,7 @@ app.post(
         mimetype: sourceMime,
         bytes: sourceSizeBytes,
       });
+      let sentAudio = null;
       const unitLead = leadId ? (await db.collection('leads').doc(String(leadId)).get()).data() : null;
       if (unitLead?.activeBusinessUnitId && unitLead.activeBusinessUnitId !== 'web') {
         const file = admin.storage().bucket().file(`crm-unit-media/${unitLead.activeBusinessUnitId}/${randomUUID()}.ogg`);
@@ -8226,7 +8230,7 @@ app.post(
         const mediaUrl = (await file.getSignedUrl({ action: 'read', expires: Date.now() + 365 * 86400000 }))[0];
         await maybeSendBusinessUnitMedia(req, leadId, { mediaType: 'audio', mediaUrl, ptt: finalPtt, mimeType: sourceMime });
       } else {
-      await asAdvisorMessage(() => sendAudioMessage(target, sourcePath, {
+      sentAudio = await asAdvisorMessage(() => sendAudioMessage(target, sourcePath, {
         ptt: finalPtt,
         forwarded: shouldForward,
         mimetype: sourceMime,
@@ -8254,7 +8258,7 @@ app.post(
         fs.unlinkSync(oggPath);
       } catch {}
 
-      return res.json({ success: true });
+      return res.json({ success: true, waMessageId: sentAudio?.key?.id || '' });
     } catch (error) {
       console.error('Error enviando audio:', error);
       try {
@@ -10576,7 +10580,14 @@ app.post('/api/web/sample-create', async (req, res) => {
 });
 
 // ============== Arranque servidor + WA ==============
-app.listen(port, () => {
+const httpServer = createServer(app);
+registerWhatsAppCalls({
+  app, server: httpServer, getSocket: getWhatsAppSock,
+  readUser: req => readAiSampleUser(req, { admin, db }),
+  readLead: async id => (await db.collection('leads').doc(id).get()).data(),
+  canAccess: canGenerateAiSample, resolveTarget: resolveLeadCallTarget,
+});
+httpServer.listen(port, () => {
   console.log(`🚀 Servidor corriendo en puerto ${port}`);
   console.log(`✅ Sistema de PIN activado`);
   console.log(`✅ Autenticación de cliente activada`);

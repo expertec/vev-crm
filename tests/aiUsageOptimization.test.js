@@ -4,6 +4,7 @@ import { compactSampleContext, sampleVisionIndexes, mergeSampleImages, canDeferE
 import { extractConversationBrief, normalizeConversationBrief, sampleInputFromConversation } from '../services/sampleConversationAgent.js';
 import { requestSampleOpenAI } from '../services/aiSampleGenerator.js';
 import { recordOpenAiUsage } from '../services/openAiUsage.js';
+import { resolveLegacyWebsiteMode } from '../services/websiteConversationRouting.js';
 
 test('deduplicates chat history without dropping human negotiation markers', () => {
   const result = compactSampleContext([{ role: 'assistant', text: '¿Cómo se llama?', mediaType: 'text' }, { role: 'customer', text: 'FC inoxidables', mediaType: 'text' }], [{ role: 'business', text: '¿Cómo se llama?', mediaType: 'text' }, { role: 'business', text: 'También ofrecemos publicidad', outsideAgent: true }]);
@@ -72,6 +73,33 @@ test('API reports actual purpose, image count, usage, request id and quota failu
   assert.equal(events[0].purpose, 'sample_brief'); assert.equal(events[0].imageCount, 1); assert.equal(events[0].requestId, 'response-1');
   assert.ok(!JSON.stringify(events[0]).includes('PRIVATE'));
   await assert.rejects(requestSampleOpenAI('responses', {}, { ...options, fetchImpl: async () => ({ ok: false, status: 429, json: async () => ({ error: { code: 'insufficient_quota', message: 'No credits' } }) }) }), (error) => error.code === 'insufficient_quota' && error.status === 503);
+});
+
+test('returning campaign contacts can resolve their legacy mode through the API with string input', async () => {
+  const events = [];
+  const options = { apiKey: 'test', recordUsage: async event => events.push(event), fetchImpl: async (_url, init) => {
+    const body = JSON.parse(init.body);
+    assert.equal(typeof body.input, 'string');
+    assert.equal(JSON.parse(body.input).text, '¡Hola! Quiero más información de la oferta de pagina web.');
+    return { ok: true, status: 200, json: async () => ({ output_text: '{"mode":"website_sales_v2"}' }) };
+  } };
+  const mode = await resolveLegacyWebsiteMode({
+    history: [{ role: 'customer', text: 'Quiero información sobre la página web de $990 al año.' }, { role: 'assistant', text: 'Voy a ayudarte con la muestra de tu página web.' }],
+    text: '¡Hola! Quiero más información de la oferta de pagina web.',
+  }, (resource, body) => requestSampleOpenAI(resource, body, options));
+  assert.equal(mode, 'website_sales_v2');
+  assert.equal(events[0].imageCount, 0);
+  assert.equal(events[0].purpose, 'legacy_website_mode');
+});
+
+test('string input preserves provider errors instead of masking them with metrics failures', async () => {
+  const events = [];
+  await assert.rejects(requestSampleOpenAI('responses', { input: 'Información de la oferta' }, {
+    apiKey: 'test', recordUsage: async event => events.push(event),
+    fetchImpl: async () => ({ ok: false, status: 429, json: async () => ({ error: { code: 'insufficient_quota', message: 'No credits' } }) }),
+  }), error => error.code === 'insufficient_quota' && error.status === 503);
+  assert.equal(events[0].status, 429);
+  assert.equal(events[0].imageCount, 0);
 });
 
 const reviewedPhotos = () => Array.from({ length: 3 }, (_, index) => ({ url: `https://storage.googleapis.com/test/photo${index}.jpg`, visionReviewedUrl: `https://storage.googleapis.com/test/photo${index}.jpg` }));
