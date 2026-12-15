@@ -109,6 +109,7 @@ function hasSocialSalesBrainContext(leadData = {}) {
 
 export function shouldBlockSequenceByLeadContext(leadData = {}, nextTrigger = '') {
   if (sharedUnitId(leadData) !== 'web') return { blocked: true, reason: 'other_business_unit' };
+  if (['human', 'review', 'opt_out'].includes(leadData.sampleAgent?.contactPreference)) return { blocked: true, reason: 'human_contact_preference' };
   if (leadData.communicationOptOut) return { blocked: true, reason: 'communication_opt_out' };
   if (leadData.archived || leadData.isArchived || leadData.archivedAt) return { blocked: true, reason: 'lead_archived' };
   if (leadData.sampleAgent?.enabled === true) return { blocked: true, reason: 'sample_conversation_agent' };

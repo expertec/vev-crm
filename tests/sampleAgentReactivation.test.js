@@ -7,6 +7,38 @@ import { WEBSITE_SALES_MODE } from '../services/websiteSalesConversation.js';
 const user = { uid: 'admin', role: 'admin' };
 const complete = () => normalizeConversationBrief({ companyName: 'Taller Norte', activity: 'Mecánica', objective: 'Más clientes', offerings: ['Afinación'], customers: 'Automovilistas', differentiators: 'No definidos', serviceArea: 'Mante', logoChoice: 'none', colorPreference: 'Verde', photosChoice: 'none' });
 
+test('Norma se puede retomar personalmente sin 409, sin mensajes automáticos y sin borrar su interés', async () => {
+  const h = harness({ extractSales: async () => assert.fail('La preferencia explícita no necesita otra interpretación'), sendFlowAudio: async () => assert.fail('No debe enviar audios') });
+  Object.assign(h.rows.get('leads/lead'), { nombre: 'Norma', estado: 'nuevo', sampleAgent: { mode: WEBSITE_SALES_MODE, enabled: false, status: 'paused', brief: { companyName: 'Podólogos Victoria', activity: 'Podología' } } });
+  const messages = [
+    ['lead', 'Eres IA ?'], ['business', 'Soy un asistente de inteligencia artificial'],
+    ['lead', 'Mm gracias no me gusta con iia'], ['business', 'De acuerdo, detengo el seguimiento. Gracias por avisarme.'],
+    ['business', '¿El seguimiento con IA o las páginas con IA?'], ['lead', 'Gs a ti'], ['business', 'Igual te comparto ejemplos de páginas que hemos hecho.'],
+  ];
+  h.rows.delete('leads/lead/messages/1');
+  messages.forEach(([sender, content], index) => h.rows.set(`leads/lead/messages/${index}`, { sender, content, mediaType: 'text', timestamp: new Date(1000 + index) }));
+  const preview = await h.call('preview', { leadId: 'lead' });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.data.manualOnly, true);
+  const result = await h.service.activate('lead', user);
+  assert.equal(result.manualOnly, true);
+  assert.equal(result.sampleAgent.enabled, false);
+  assert.equal(result.sampleAgent.contactPreference, 'human');
+  assert.equal(result.sampleAgent.brief.companyName, 'Podólogos Victoria');
+  assert.equal(h.rows.get('leads/lead').estado, 'nuevo');
+  assert.equal(h.sends.length, 0);
+});
+
+test('un stop inferido por el modelo sin rechazo del cliente abre revisión personal y no un bloqueo definitivo', async () => {
+  const h = harness({ extractSales: async () => ({ stop: true }) });
+  Object.assign(h.rows.get('leads/lead').sampleAgent, { mode: WEBSITE_SALES_MODE });
+  const preview = await h.call('preview', { leadId: 'lead' });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.data.manualOnly, true);
+  assert.equal(preview.data.reviewPending, 'contact_intent_review');
+  assert.equal(h.sends.length, 0);
+});
+
 test('reactivar al contacto que volvió de campaña reconoce el intercambio anterior', async () => {
   const preview = await buildReactivationPreview({
     lead: { sampleAgent: { mode: WEBSITE_SALES_MODE } },
@@ -289,7 +321,8 @@ test('filtra por mensajes del cliente aunque nuestra respuesta sea posterior al 
 });
 
 test('respeta una cancelación detectada en el historial y no guarda una reactivación', async () => {
-  const h = harness({ extract: async () => ({ brief: complete(), action: 'pause' }) });
+  const h = harness({ extract: async () => assert.fail('La cancelación explícita se reconoce antes del modelo') });
+  h.rows.set('leads/lead/messages/1', { sender: 'lead', content: 'No me escribas más, no me interesa la página.', timestamp: new Date(), mediaType: 'text' });
   assert.equal((await h.call('preview', { leadId: 'lead' })).status, 409);
   assert.equal(h.sends.length, 0);
 });

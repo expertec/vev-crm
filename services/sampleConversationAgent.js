@@ -10,6 +10,8 @@ import { isWebsiteCampaignIntro, isReturningWebsiteCampaign } from '../utils/web
 import { WEBSITE_SALES_MODE, buildWebsiteSalesTurn, extractWebsiteSalesTurn } from './websiteSalesConversation.js';
 import { COMMERCIAL_TONE_INSTRUCTIONS, COMPANY_TRUST_INSTRUCTIONS, CONVERSATION_CONTINUITY_INSTRUCTIONS, RESUME_CONTEXT_INSTRUCTIONS } from './commercialTone.js';
 import { needsWebsiteSalesRouting, resolveLegacyWebsiteMode, recoverWebsiteSales } from './websiteConversationRouting.js';
+import { isChatDocument, enrichChatDocument, mergeDocumentMemory, rememberedDocumentContext } from './chatDocumentContext.js';
+import { contactIntent, historyContactIntent, advisorAnsweredLatestCustomer, asksAboutAI } from './contactPreference.js';
 
 const clean = (value, limit = 1000) => String(value || '').trim().slice(0, limit);
 const fingerprint = (value) => createHash('sha256').update(JSON.stringify(value, (_key, item) => item && typeof item === 'object' && !Array.isArray(item)
@@ -186,23 +188,31 @@ export function agentCanReply(lead = {}) {
     && !['compro', 'cliente', 'no interesado'].includes(clean(lead.estado).toLowerCase());
 }
 
-export function createSampleConversationContextLoader({ transcribe }) {
-  return async ({ leadRef, history = [] }) => {
+export function createSampleConversationContextLoader({ transcribe, readDocument }) {
+  return async ({ leadRef, history = [], documents = [] }) => {
     const snapshot = await leadRef.collection('messages').orderBy('timestamp', 'desc').limit(20).get();
-    const context = [];
+    const context = rememberedDocumentContext(documents);
+    const recentDocuments = new Set(snapshot.docs.filter(doc => isChatDocument(doc.data())).slice(0, 3).map(doc => doc.id));
     const recentAudios = new Set(snapshot.docs.filter((doc) => { const m = doc.data(); return m.sender === 'business' && !m.transcription && !m.content && ['audio', 'audio_ptt', 'ptt'].includes(m.mediaType); }).slice(0, 3).map((doc) => doc.id));
     for (const doc of snapshot.docs.slice().reverse()) {
-      const message = doc.data();
+      let message = doc.data();
       if (message.businessUnitId && message.businessUnitId !== 'web') continue;
       if (!['lead', 'business'].includes(message.sender)) continue;
       let text = message.transcription?.text || message.transcription || message.content || '';
+      if (isChatDocument(message) && (message.documentAnalysis || recentDocuments.has(doc.id) && readDocument)) {
+        message = await enrichChatDocument(message, { readDocument, leadId: leadRef.id, messageRef: doc.ref });
+        text = message.documentText;
+      }
       if (message.sender === 'business' && !text && ['audio', 'audio_ptt', 'ptt'].includes(message.mediaType) && recentAudios.has(doc.id) && transcribe) {
         try {
           text = clean(await transcribe({ mediaUrl: message.mediaUrl }), 2000);
           if (text) await doc.ref.update({ transcription: text });
         } catch { /* El contenido desconocido no autoriza inventar una oferta. */ }
       }
-      context.push({ role: message.sender === 'lead' ? 'customer' : 'business', text: clean(text, 2000) || '[Archivo sin transcripción; contenido desconocido]', mediaType: message.mediaType || 'text',
+      const remembered = context.findIndex(item => item.messageId === doc.id);
+      if (remembered >= 0) context.splice(remembered, 1);
+      context.push({ role: message.sender === 'lead' ? 'customer' : 'business', text: clean(text, isChatDocument(message) ? 10000 : 2000) || '[Archivo sin transcripción; contenido desconocido]', mediaType: message.mediaType || 'text',
+        ...(message.documentStatus ? { documentStatus: message.documentStatus } : {}),
         origin: message.origin || 'unknown',
         messageId: doc.id,
         timestamp: message.timestamp?.toMillis?.() || (message.timestamp ? new Date(message.timestamp).getTime() : 0) || 0,
@@ -214,7 +224,7 @@ export function createSampleConversationContextLoader({ transcribe }) {
 }
 
 // Durable inbox + lease. Persist first, then answer one quiet batch rather than each fragment.
-export function createSampleConversationAgent({ db, send, generate, preparePayment, sendPayment, interpretReminder = interpretConversationReminder, extract = extractConversationBrief, extractSales = extractWebsiteSalesTurn, resolveLegacyMode = resolveLegacyWebsiteMode, interpretApproval = interpretSampleApproval, transcribe, sendFlowAudio, sendPackage, onWelcomeSent = async () => {}, onInbound = async () => {}, loadAudioOptions = async () => [], loadConversationContext = async () => [], loadSalesKnowledge = async () => SAMPLE_CAMPAIGN_OFFER, debounceMs = 4000, imageDebounceMs = debounceMs ? Math.max(debounceMs, 8000) : 0, now = Date.now, logger = console }) {
+export function createSampleConversationAgent({ db, send, generate, preparePayment, sendPayment, interpretReminder = interpretConversationReminder, extract = extractConversationBrief, extractSales = extractWebsiteSalesTurn, resolveLegacyMode = resolveLegacyWebsiteMode, interpretApproval = interpretSampleApproval, transcribe, readDocument, sendFlowAudio, sendPackage, onWelcomeSent = async () => {}, onInbound = async () => {}, loadAudioOptions = async () => [], loadConversationContext = async () => [], loadSalesKnowledge = async () => SAMPLE_CAMPAIGN_OFFER, debounceMs = 4000, imageDebounceMs = debounceMs ? Math.max(debounceMs, 8000) : 0, now = Date.now, logger = console }) {
   const timers = new Map();
   let resuming = false;
   let legacyCursor = null;
@@ -275,7 +285,16 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
       const entries = [];
       let failedAudio = false;
       for (const doc of docs) {
-        const item = doc.data();
+        let item = doc.data();
+        if (isChatDocument(item)) {
+          if (!await isCurrent()) return;
+          await leadRef.update({ 'sampleAgent.leaseUntil': new Date(now() + 5 * 60_000) });
+          const sourceId = item.messageId || '';
+          item = await enrichChatDocument(item, { readDocument, leadId: leadRef.id, messageRef: sourceId ? leadRef.collection('messages').doc(sourceId) : undefined, now });
+          await doc.ref.update({ documentAnalysis: item.documentAnalysis });
+          item.caption = item.content || '';
+          item.content = item.documentText;
+        }
         if (['audio', 'audio_ptt', 'ptt'].includes(item.mediaType)) {
           if (!item.transcription && !item.transcriptionError) {
             try {
@@ -298,6 +317,8 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
       if (!await isCurrent()) return;
       const anchorItem = entries.at(-1);
       const text = entries.map((item) => item.content).filter(Boolean).join('\n');
+      const userText = entries.map(item => isChatDocument(item) ? item.caption : item.content).filter(Boolean).join('\n');
+      agent.documents = mergeDocumentMemory(agent.documents || [], entries);
       const incomingImages = entries.filter(item => item.mediaType === 'image' && publicImageUrl(item.mediaUrl)).map(item => ({ url: item.mediaUrl, caption: clean(item.content, 300) }));
       const normalizedBefore = normalizeConversationBrief(agent.brief, agent.images || []);
       continueWithoutUnusableLogo(normalizedBefore, agent.history || []);
@@ -325,19 +346,27 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
         let routedMode = '';
         let routedContext;
         if (needsWebsiteSalesRouting(lead)) {
-          routedContext = await loadConversationContext({ leadRef, history: agent.history || [] });
+          routedContext = await loadConversationContext({ leadRef, history: agent.history || [], documents: agent.documents });
           routedMode = await resolveLegacyMode({ history: agent.history || [], conversationContext: routedContext, text });
           agent.mode = routedMode;
           if (routedMode === WEBSITE_SALES_MODE) agent.sales = recoverWebsiteSales({ ...lead, sampleAgent: agent }, [...(agent.history || []), ...routedContext]);
         }
-        const conversationContext = routedContext || await loadConversationContext({ leadRef, history: agent.history || [] });
+        const conversationContext = routedContext || await loadConversationContext({ leadRef, history: agent.history || [], documents: agent.documents });
+        const preference = historyContactIntent([...conversationContext, ...entries.map(item => ({ role: 'customer', text: isChatDocument(item) ? item.caption : item.content, mediaType: item.mediaType }))], agent.contactPreference);
+        const advisorAlreadyReplied = advisorAnsweredLatestCustomer(conversationContext);
         const currentHash = fingerprint(agent.brief || {});
         let decision;
         let approved = false;
-        const reminder = !failedAudio ? await interpretReminder({ text, history: [...(agent.history || []), ...conversationContext], previous: lead.agentReminder || {}, at: now() }) : null;
-        if (reminder) {
+        const reminder = !preference && !advisorAlreadyReplied && !failedAudio && userText.trim() ? await interpretReminder({ text: userText, history: [...(agent.history || []), ...conversationContext], previous: lead.agentReminder || {}, at: now() }) : null;
+        if (preference === 'opt_out') {
+          turn = { brief: agent.brief || {}, images, action: 'pause', contactPreference: 'opt_out', reply: 'De acuerdo, detengo el seguimiento. Gracias por avisarme.', hash: '', batchKey, version: agent.version || '', audioMoment: '' };
+        } else if (preference === 'human') {
+          turn = { brief: agent.brief || {}, images, ...(agent.mode === WEBSITE_SALES_MODE ? { sales: agent.sales || {} } : {}), action: 'handoff', reviewReason: asksAboutAI(userText) ? 'ai_identity_question' : 'human_preference', contactPreference: 'human', reply: '', hash: agent.confirmationHash || '', batchKey, version: agent.version || '', audioMoment: '' };
+        } else if (advisorAlreadyReplied && contactIntent(userText) !== 'opt_out') {
+          turn = { brief: agent.brief || {}, images, action: 'silent', reply: '', hash: agent.confirmationHash || '', batchKey, version: agent.version || '', audioMoment: '' };
+        } else if (reminder) {
           turn = { brief: agent.brief || {}, images, action: 'reminder', reminder, reply: reminder.reply, hash: agent.confirmationHash || '', batchKey, version: agent.version || '', audioMoment: '' };
-        } else if (hasUntranscribedAdvisorReply(conversationContext) && !/no me (?:escribas|env[ií]es)|cancelar|cancela|detente|pausa|hablar con (?:una persona|un humano|un asesor)/i.test(text)) {
+        } else if (hasUntranscribedAdvisorReply(conversationContext) && !/no me (?:escribas|env[ií]es)|cancelar|cancela|detente|pausa|hablar con (?:una persona|un humano|un asesor)/i.test(userText)) {
           turn = { brief: agent.brief || {}, images, action: 'silent', reply: '', hash: agent.confirmationHash || '', batchKey, version: agent.version || '', audioMoment: '' };
         } else if (agent.mode === WEBSITE_SALES_MODE) {
           try { audioOptions = (await loadAudioOptions()).filter(audio => !agent.audioMomentsSent?.includes(audio.moment)); }
@@ -347,16 +376,20 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
             && !agent.brief?.companyName && !agent.brief?.activity && !images.length && !failedAudio
             && !conversationContext.some(item => item.outsideAgent)
             && entries.every(item => item.mediaType === 'text' && isWebsiteCampaignIntro(item.content));
-          const decision = lead.planDeposit?.status === 'paid'
+          let decision = lead.planDeposit?.status === 'paid'
             ? { nextStep: 'paid_claim', needsHuman: true, handoffReason: 'unverified_terms' }
             : campaignGreetingOnly ? { reply: '' }
             : failedAudio && !text
             ? { ...(agent.sales || {}), reply: acknowledgement }
-            : /\b(?:no me (?:escribas|env[ií]es)|cancelar|cancela|detente|pausa)\b/i.test(text)
+            : /\b(?:no me (?:escribas|env[ií]es)|cancelar|cancela|detente|pausa)\b/i.test(userText)
             ? { stop: true }
-            : /hablar con (?:una persona|un humano|un asesor)/i.test(text) ? { needsHuman: true, handoffReason: 'explicit_human' }
+            : /hablar con (?:una persona|un humano|un asesor)/i.test(userText) ? { needsHuman: true, handoffReason: 'explicit_human' }
             : await extractSales({ sales: agent.sales || {}, history: agent.history || [], conversationContext, text, failedAudio, recoveringLegacy: routedMode === WEBSITE_SALES_MODE, returningCampaign });
-          turn = buildWebsiteSalesTurn({ agent, decision, images, batchKey, audioOptions, conversationContext, returningCampaign });
+          if (decision.stop && contactIntent(userText) !== 'opt_out') {
+            decision = { ...decision, stop: false, needsHuman: true, handoffReason: 'explicit_human', reply: '' };
+            turn = { brief: agent.brief || {}, images, sales: agent.sales || {}, action: 'handoff', reviewReason: 'contact_intent_review', contactPreference: 'review', reply: '', hash: agent.confirmationHash || '', batchKey, version: agent.version || '', audioMoment: '' };
+          }
+          if (!turn) turn = buildWebsiteSalesTurn({ agent, decision, images, batchKey, audioOptions, conversationContext, returningCampaign });
           if (turn.action === 'start_sample') {
             const brief = normalizeConversationBrief(turn.brief, images);
             const missing = missingBriefQuestion(brief);
@@ -366,7 +399,7 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
               messages: [], audioMoment: '', audioIntro: false };
           }
           if (failedAudio && !text) turn = { ...turn, sales: agent.sales || {}, reply: acknowledgement, messages: [], audioMoment: '' };
-        } else if (/\b(?:no me (?:escribas|env[ií]es)|cancelar|cancela|detener|detente|pausar|pausa|hablar con (?:una persona|un humano|un asesor))\b/i.test(text)) {
+        } else if (/\b(?:no me (?:escribas|env[ií]es)|cancelar|cancela|detener|detente|pausar|pausa|hablar con (?:una persona|un humano|un asesor))\b/i.test(userText)) {
           decision = { brief: normalizeConversationBrief(agent.brief, images), action: 'pause', reply: '' };
         } else if (agent.status === 'generating') {
           const business = agent.negocioId ? (await db.collection('Negocios').doc(agent.negocioId).get()).data() : null;
@@ -393,9 +426,9 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
             ? { ...SAMPLE_CAMPAIGN_OFFER, packages: [], defaultPackageId: '' }
             : { ...await loadSalesKnowledge(), ...(agent.recoveryOffer ? { recoveryOffer: agent.recoveryOffer } : {}) };
           const awaitingApproval = !failedAudio && Boolean(agent.confirmationHash) && !missingBriefQuestion(normalizeConversationBrief(agent.brief, agent.images || []))
-            && !hasNewImage && (agent.confirmationHash === currentHash || (agent.status === 'awaiting_confirmation' && agent.history?.at(-1)?.text === briefSummary(agent.brief)));
+            && !hasNewImage && !entries.some(isChatDocument) && (agent.confirmationHash === currentHash || (agent.status === 'awaiting_confirmation' && agent.history?.at(-1)?.text === briefSummary(agent.brief)));
           if (awaitingApproval) {
-            const approval = isExplicitSampleConfirmation(text) && !conversationContext.some((item) => item.outsideAgent) ? { intent: 'approve' }
+            const approval = isExplicitSampleConfirmation(userText) && !entries.some(isChatDocument) && !conversationContext.some((item) => item.outsideAgent) ? { intent: 'approve' }
               : await interpretApproval({ brief: agent.brief, history: agent.history || [], conversationContext, text, salesKnowledge, usageContext: { leadId: leadRef.id } });
             if (approval.intent === 'approve') { approved = true; decision = { brief: agent.brief, action: 'generate', reply: '' }; }
             else if (['related', 'clarify', 'handoff'].includes(approval.intent)) decision = { brief: agent.brief, action: approval.intent, reply: approval.reply, packageId: '' };
@@ -411,7 +444,7 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
           }
           if (!decision) decision = await extract({
             brief: agent.brief, images, history: agent.history || [], conversationContext, audioOptions, salesKnowledge, usageContext: { leadId: leadRef.id },
-            message: { text, ...(agent.sales?.advertisingReviewPending ? { advertisingReviewPending: true } : {}), ...(previousVisualFacts ? { previousVisualFacts } : {}), briefReviewedByAdvisor: Boolean(agent.manualContextUpdatedAt), mediaType: entries.length === 1 ? entries[0].mediaType : 'batch', messages: entries.map((item) => ({ text: item.content, mediaType: item.mediaType })), gapHours: agent.updatedAt ? Math.max(0, (now() - millis(agent.updatedAt)) / 3600_000) : 0 },
+            message: { text, ...(agent.sales?.advertisingReviewPending ? { advertisingReviewPending: true } : {}), ...(previousVisualFacts ? { previousVisualFacts } : {}), briefReviewedByAdvisor: Boolean(agent.manualContextUpdatedAt), mediaType: entries.length === 1 ? entries[0].mediaType : 'batch', messages: entries.map((item) => ({ text: item.content, mediaType: item.mediaType, ...(isChatDocument(item) ? { fileName: item.fileName || '', documentStatus: item.documentStatus } : {}) })), gapHours: agent.updatedAt ? Math.max(0, (now() - millis(agent.updatedAt)) / 3600_000) : 0 },
           });
         }
         if (!turn && decision.resumeShouldReply === false && !['pause', 'handoff'].includes(decision.action)) {
@@ -558,9 +591,11 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
           'sampleAgent.brief': turn.brief, 'sampleAgent.images': turn.images, 'sampleAgent.history': history,
           'sampleAgent.confirmationHash': ['confirm', 'respond', 'silent'].includes(turn.action) ? turn.hash : '',
           'sampleAgent.enabled': enabled, 'sampleAgent.status': status, 'sampleAgent.deliveryPaused': ['pause', 'handoff'].includes(turn.action),
+          'sampleAgent.documents': agent.documents || [],
           'sampleAgent.hasPendingWork': enabled && revision(current) !== expectedRevision,
           'sampleAgent.updatedAt': new Date(now()), 'sampleAgent.error': '',
-          'sampleAgent.pauseReason': turn.action === 'handoff' ? (turn.sales ? 'website_sales_advisor_required' : 'other_service_or_human_conversation') : '',
+          'sampleAgent.pauseReason': turn.action === 'handoff' ? turn.reviewReason || (turn.sales ? 'website_sales_advisor_required' : 'other_service_or_human_conversation') : '',
+          ...(turn.contactPreference ? { 'sampleAgent.contactPreference': turn.contactPreference } : {}),
           ...(turn.action === 'handoff' || turn.reviewPending ? { 'sampleAgent.review': { status: 'pending', reason: turn.reviewPending || turn.reviewReason || 'needs_review', customerMessage: clean(text, 2000), createdAt: new Date(now()) } } : {}),
           'sampleAgent.audioMomentsSent': [...new Set([...(agent.audioMomentsSent || []), ...(sentAudioMoment ? [sentAudioMoment] : [])])],
           ...(turn.nextMode ? { 'sampleAgent.mode': turn.nextMode } : {}),
@@ -598,7 +633,9 @@ export function createSampleConversationAgent({ db, send, generate, preparePayme
         if (existing.exists) return false;
         const current = (await tx.get(leadRef)).data() || {};
         await onInbound(leadRef, current, tx);
-        tx.set(ref, { content: clean(message.content, 4000), mediaType: clean(message.mediaType, 20), mediaUrl: publicImageUrl(message.mediaUrl), receivedAt: new Date(now()), sequence: revision(current) + 1, state: 'pending' });
+        tx.set(ref, { content: clean(message.content, 4000), mediaType: clean(message.mediaType, 20), mediaUrl: publicImageUrl(message.mediaUrl), messageId,
+          fileName: clean(message.fileName, 200), mimeType: clean(message.mimeType, 160), ...(message.documentAnalysis ? { documentAnalysis: message.documentAnalysis } : {}),
+          receivedAt: new Date(now()), sequence: revision(current) + 1, state: 'pending' });
         tx.update(leadRef, { 'sampleAgent.inboxRevision': revision(current) + 1, 'sampleAgent.hasPendingWork': true, 'sampleAgent.lastInboundAt': new Date(now()), 'sampleAgent.lastInboundMediaType': message.mediaType || 'text' });
         return true;
       });

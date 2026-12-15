@@ -12,7 +12,8 @@ export function extractUnitMessage(raw) {
   }
   if (body.conversation || body.extendedTextMessage?.text) return { content: body.conversation || body.extendedTextMessage.text, mediaType: 'text' };
   for (const [key, type] of [['imageMessage', 'image'], ['audioMessage', 'audio'], ['videoMessage', 'video'], ['documentMessage', 'document']]) {
-    if (body[key]) return { content: body[key].caption || body[key].fileName || '', mediaType: type, mimetype: body[key].mimetype || '' };
+    if (body[key]) return { content: body[key].caption || (type === 'document' ? '' : body[key].fileName) || '', mediaType: type, mimetype: body[key].mimetype || '',
+      ...(type === 'document' ? { fileName: body[key].fileName || 'Documento', mimeType: body[key].mimetype || 'application/octet-stream' } : {}) };
   }
   return null;
 }

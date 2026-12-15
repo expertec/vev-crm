@@ -52,3 +52,11 @@ test('persistencia atómica: ecos no duplican revisiones ni cambian envíos auto
   assert.equal(memory.read('leads/juan').sampleAgent.inboxRevision, 3);
   assert.equal(memory.read('leads/juan').sampleAgent.enabled, true);
 });
+
+test('la respuesta del asesor resuelve la alerta sin reactivar respuestas automáticas', () => {
+  const at = new Date(1000);
+  const patch = advisorRevisionPatch({ sampleAgent: { enabled: false, review: { status: 'pending', reason: 'ai_identity_question' } } }, at);
+  assert.equal(patch['sampleAgent.review.status'], 'resolved');
+  assert.equal(patch['sampleAgent.review.resolvedAt'], at);
+  assert.equal(patch['sampleAgent.enabled'], undefined);
+});

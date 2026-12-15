@@ -8,7 +8,7 @@ import { createBusinessUnitAgent, interpretBusinessUnitTurn } from './services/b
 import { createVenboDemoInterpreter } from './services/venboDemoAgent.mjs';
 import { createBusinessUnitChannels } from './services/businessUnitChannels.js';
 import { registerBusinessUnitRoutes } from './routes/businessUnitRoutes.js';
-import { downloadMediaMessage } from 'baileys';
+import { downloadMediaMessage, normalizeMessageContent } from 'baileys';
 import { asAdvisorMessage, asBusinessUnitMessage } from './services/hybridConversation.js';
 import cors from 'cors';
 import bodyParser from 'body-parser';
@@ -5575,7 +5575,8 @@ registerSamplePackageRoutes(app, { db, bucket: admin.storage().bucket(), readUse
 const closingStore = createClosingConfigStore(db);
 const welcomeRecovery = createSampleWelcomeRecovery({ db, store: closingStore, send: sendMessageToLead });
 const pauseSalesAutomation = ref => Promise.all([closingAgent.pause(ref), welcomeRecovery.cancel(ref)]);
-const closingAgent = createClosingAgent({ db, store: closingStore, bucket: admin.storage().bucket(), send: sendMessageToLead, sendImage: sendImageToLead, sendAudio: sendAudioUrlToLead,
+const readChatDocument = createPresentationContextReader({ bucket: admin.storage().bucket(), mode: 'chat' });
+const closingAgent = createClosingAgent({ readDocument: readChatDocument, db, store: closingStore, bucket: admin.storage().bucket(), send: sendMessageToLead, sendImage: sendImageToLead, sendAudio: sendAudioUrlToLead,
   preparePayment: (leadId, body) => planDepositService.prepare(leadId, body), sendPayment: (leadId, id) => planDepositService.send(leadId, id),
   cancelSequences: leadId => cancelAllSequences(leadId), transcribe: createSampleAudioTranscriber({ bucket: admin.storage().bucket() }) });
 const closingFulfillment = createClosingFulfillment({ db, store: closingStore, bucket: admin.storage().bucket(), send: sendMessageToLead, sendImage: sendImageToLead, cancelSequences: leadId => cancelAllSequences(leadId) });
@@ -5587,8 +5588,8 @@ const sampleConversationAgent = createSampleConversationAgent({
   preparePayment: (leadId, body) => planDepositService.prepare(leadId, body),
   sendPayment: (leadId, id, options) => planDepositService.send(leadId, id, options),
   onWelcomeSent: welcomeRecovery.enroll, onInbound: welcomeRecovery.cancelInTransaction,
-  extract: extractSampleBrief,
-  loadConversationContext: createSampleConversationContextLoader({ transcribe: createSampleAudioTranscriber({ bucket: admin.storage().bucket() }) }),
+  extract: extractSampleBrief, readDocument: readChatDocument,
+  loadConversationContext: createSampleConversationContextLoader({ readDocument: readChatDocument, transcribe: createSampleAudioTranscriber({ bucket: admin.storage().bucket() }) }),
   sendPackage: createSamplePackageSender({ db, bucket: admin.storage().bucket(), sendAudio: sendAudioUrlToLead, sendImage: sendImageToLead, sendText: sendMessageToLead }),
   loadSalesKnowledge: loadSampleSalesKnowledge, db, send: sendMessageToLead, generate: queueConversationSample,
   transcribe: createSampleAudioTranscriber({ bucket: admin.storage().bucket() }),
@@ -5597,7 +5598,7 @@ const sampleConversationAgent = createSampleConversationAgent({
 });
 const businessUnitStore = createBusinessUnitStore({ db });
 let businessUnitChannels;
-const businessUnitAgent = createBusinessUnitAgent({ db, store: businessUnitStore,
+const businessUnitAgent = createBusinessUnitAgent({ readDocument: readChatDocument, db, store: businessUnitStore,
   interpret: createVenboDemoInterpreter({ fallback: interpretBusinessUnitTurn }),
   send: input => businessUnitChannels.send(input), sendMedia: input => businessUnitChannels.sendMedia(input), transcribe: createSampleAudioTranscriber({ bucket: admin.storage().bucket() }) });
 businessUnitChannels = createBusinessUnitChannels({ db, store: businessUnitStore, agent: businessUnitAgent,
@@ -5613,7 +5614,8 @@ businessUnitChannels = createBusinessUnitChannels({ db, store: businessUnitStore
   sharedMediaSend: (leadId, media) => media.mediaType === 'audio' ? sendAudioUrlToLead(leadId, media.mediaUrl, { ptt: media.ptt !== false, forwarded: false }) : sendMediaUrlToLead(leadId, media),
   persistShared: ({ leadId, unitId, text }) => asBusinessUnitMessage({ businessUnitId: unitId, channelId: 'shared', routing: true }, () => sendMessageToLead(leadId, text)),
   downloadMedia: async (raw, unitId, parsed) => {
-    const media = raw.message?.imageMessage || raw.message?.audioMessage || raw.message?.videoMessage || raw.message?.documentMessage;
+    const body = normalizeMessageContent(raw.message) || {};
+    const media = body.imageMessage || body.audioMessage || body.videoMessage || body.documentMessage;
     if (Number(media?.fileLength || 0) > 20 * 1024 * 1024) return '';
     const data = await downloadMediaMessage(raw, 'buffer', {});
     if (data.length > 20 * 1024 * 1024) return '';
@@ -5639,7 +5641,7 @@ async function maybeSendBusinessUnitMedia(req, leadId, media) {
 
 registerBusinessUnitRoutes(app, { db, store: businessUnitStore, agent: businessUnitAgent, readUser: req => readAiSampleUser(req, { admin, db }),
   sessions: { state: getUnitSessionState, connect: connectUnitSession, disconnect: logoutUnitSession } });
-const sampleReactivation = registerSampleReactivationRoutes(app, { db, onWelcomeSent: welcomeRecovery.enroll, extract: extractSampleBrief, generate: queueConversationSample, loadAudioOptions: () => loadSampleFlowAudioOptions(db), sendFlowAudio: createSampleFlowAudioSender({ db, bucket: admin.storage().bucket(), sendAudio: sendAudioUrlToLead }), readUser: (req) => readAiSampleUser(req, { admin, db }), transcribe: createSampleAudioTranscriber({ bucket: admin.storage().bucket() }), send: sendMessageToLead, cancelSequences: (leadId) => cancelAllSequences(leadId) });
+const sampleReactivation = registerSampleReactivationRoutes(app, { readDocument: readChatDocument, db, onWelcomeSent: welcomeRecovery.enroll, extract: extractSampleBrief, generate: queueConversationSample, loadAudioOptions: () => loadSampleFlowAudioOptions(db), sendFlowAudio: createSampleFlowAudioSender({ db, bucket: admin.storage().bucket(), sendAudio: sendAudioUrlToLead }), readUser: (req) => readAiSampleUser(req, { admin, db }), transcribe: createSampleAudioTranscriber({ bucket: admin.storage().bucket() }), send: sendMessageToLead, cancelSequences: (leadId) => cancelAllSequences(leadId) });
 setSampleConversationHandler(sampleConversationAgent.receive);
 registerSampleAgentAudioRoutes(app, { db, bucket: admin.storage().bucket(), readUser: (req) => readAiSampleUser(req, { admin, db }) });
 const sampleRecoveryService = registerSampleRecoveryRoutes(app, {

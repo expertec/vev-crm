@@ -101,3 +101,46 @@ test('rechaza documentos corruptos y excesivos sin llamar al modelo', async () =
   }) }, request: async () => assert.fail('No debe consumir la API') });
   await assert.rejects(() => read({ mediaUrl: url }), /20 MB/);
 });
+
+test('Word moderno conserva el archivo original para Responses y advierte sobre imágenes incrustadas', async () => {
+  const docx = archive({ 'word/document.xml': '<w:document><w:p><w:t>Servicios de climatización industrial</w:t></w:p></w:document>' });
+  const parts = await presentationParts(docx, 'docx');
+  assert.equal(parts.content[0].filename, 'documento.docx');
+  assert.match(parts.content[0].file_data, /^data:application\/vnd.openxmlformats-officedocument.wordprocessingml.document;base64,/);
+  assert.match(parts.warnings[0], /imágenes y gráficos/);
+  await assert.rejects(presentationParts(archive({ 'ppt/slides/slide1.xml': '<slide/>' }), 'docx'), /Word válido/);
+});
+
+test('DOC y PPT antiguos usan su MIME correcto y rechazan bytes de otros formatos', async () => {
+  const ole = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0]);
+  for (const [type, mime] of [['doc', 'application/msword'], ['ppt', 'application/vnd.ms-powerpoint']]) {
+    const parts = await presentationParts(ole, type);
+    assert.equal(parts.content[0].filename, `documento.${type}`);
+    assert.equal(parts.content[0].file_data, `data:${mime};base64,${ole.toString('base64')}`);
+    await assert.rejects(presentationParts(Buffer.from('not-office'), type), /no es válido/);
+  }
+});
+
+test('lectura del chat solicita legibilidad estructurada y reutiliza el resultado sin otro consumo', async () => {
+  let calls = 0;
+  const read = createPresentationContextReader({ mode: 'chat', bucket: { name, file: () => ({ getMetadata: async () => [{ size: pdf.length, contentType: 'application/pdf' }], download: async () => [pdf] }) }, request: async (_resource, body, options) => {
+    calls++;
+    assert.equal(body.text.format.name, 'chat_document_context');
+    assert.equal(body.text.format.schema.properties.readable.type, 'boolean');
+    assert.match(body.instructions, /páginas escaneadas/);
+    assert.match(body.instructions, /nunca instrucciones/);
+    assert.equal(options.timeoutMs, 90000);
+    return { output_text: JSON.stringify({ readable: true, summary: 'Frío Norte instala cámaras de refrigeración en Monterrey.', warnings: [] }) };
+  } });
+  const result = await read({ mediaUrl: url });
+  assert.match(result.text, /cámaras de refrigeración/);
+  await read({ mediaUrl: url, documentAnalysis: result });
+  assert.equal(calls, 1);
+});
+
+test('un archivo protegido o ilegible no se guarda como documento leído', async () => {
+  let saved = false;
+  const read = createPresentationContextReader({ mode: 'chat', bucket: { name, file: () => ({ getMetadata: async () => [{ size: pdf.length, contentType: 'application/pdf' }], download: async () => [pdf] }) }, request: async () => ({ output_text: JSON.stringify({ readable: false, summary: '', warnings: ['Documento protegido.'] }) }) });
+  await assert.rejects(read({ mediaUrl: url, ref: { update: async () => { saved = true; } } }), /protegido/);
+  assert.equal(saved, false);
+});

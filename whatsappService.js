@@ -9,6 +9,7 @@ import {
   DisconnectReason,
   Browsers,
   downloadMediaMessage,
+  normalizeMessageContent,
 } from 'baileys';
 import QRCode from 'qrcode-terminal';
 import Pino from 'pino';
@@ -1846,7 +1847,7 @@ export async function connectToWhatsApp() {
           let documentDetails = null;
 
           const baseMessage = msg.message || {};
-          const inner =
+          const inner = normalizeMessageContent(baseMessage) ||
             baseMessage?.ephemeralMessage?.message ||
             baseMessage?.viewOnceMessage?.message ||
             baseMessage?.deviceSentMessage?.message ||

@@ -1,7 +1,10 @@
 const key = (item) => `${['assistant', 'business'].includes(item.role) ? 'business' : 'customer'}:${String(item.text || '').replace(/\s+/g, ' ').trim()}:${item.mediaType || 'text'}`;
 
 export function compactSampleContext(history = [], context = []) {
-  const recent = context.slice(-12);
+  const latest = context.slice(-12);
+  const ids = new Set(latest.map(item => item.messageId).filter(Boolean));
+  const documents = context.filter(item => item.mediaType === 'document' && item.documentStatus === 'ready' && !ids.has(item.messageId)).slice(-4);
+  const recent = [...documents, ...latest.slice(-(12 - documents.length))];
   const known = new Set(recent.map(key));
   return { history: history.slice(-12).filter((item) => !known.has(key(item))), conversationContext: recent };
 }

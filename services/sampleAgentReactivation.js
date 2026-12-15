@@ -1,3 +1,5 @@
+import { isChatDocument, enrichChatDocument } from './chatDocumentContext.js';
+import { historyContactIntent, humanPreferencePatch } from './contactPreference.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { agentCanReply, briefSummary, extractConversationBrief, missingBriefQuestion, normalizeConversationBrief, sampleBriefHash, sampleInputFromConversation } from './sampleConversationAgent.js';
 import { canGenerateAiSample } from './aiSampleAccess.js';
@@ -12,6 +14,13 @@ const hash = (value) => createHash('sha256').update(JSON.stringify(value)).diges
 const error = (message, status = 409) => Object.assign(new Error(message), { status });
 const internalResumeMessage = /retom(?:amos|emos) (?:tu|la|el)|reanud(?:amos|emos)|reactiv(?:amos|emos)|(?:estaba|hab[ií]amos|hemos).{0,20}pausad|(?:ya revis[eé]|revisando).{0,20}(?:historial|lo que me compartiste)/i;
 const contextualReply = (reply, fallback) => reply?.trim() && !internalResumeMessage.test(reply) ? reply.trim() : fallback;
+function manualReactivationPreview({ lead, history, images, failedAudios, reason = 'human_preference' }) {
+  return { mode: lead.sampleAgent?.mode || WEBSITE_SALES_MODE, brief: normalizeConversationBrief(lead.sampleAgent?.brief || {}, images), images,
+    history: history.slice(-24), reply: reason === 'human_preference'
+      ? 'Este contacto prefiere atención personal. Puedes continuar desde el chat como asesor; el asistente no enviará respuestas automáticas.'
+      : 'La intención del contacto necesita revisión. Puedes continuar personalmente desde el chat, sin cerrar la oportunidad ni enviar mensajes automáticos.',
+    manualOnly: true, reviewPending: reason, sendMode: 'manual', status: 'paused', failedAudios, videoCount: 0 };
+}
 export function hasDeliveredSample(lead) {
   if (lead.sampleAgent?.regenerationId && lead.sampleAgent?.regenerationRequestedAt && lead.sampleAgent.status !== 'completed') return false;
   if (lead.sampleAgent?.status === 'completed' || lead.webSales?.sample?.sentAt || lead.siteSentAt) return true;
@@ -40,8 +49,17 @@ export async function readReactivationMessages(leadRef) {
   return snap.docs.map((doc) => ({ ...doc.data(), id: doc.id, ref: doc.ref })).reverse().filter((m) => ['lead', 'business'].includes(m.sender) && (!m.businessUnitId || m.businessUnitId === 'web'));
 }
 
-export async function buildReactivationPreview({ lead, messages, transcribe, extract = extractConversationBrief, extractSales = extractWebsiteSalesTurn, resolveLegacyMode = resolveLegacyWebsiteMode }) {
+export async function buildReactivationPreview({ lead, messages, transcribe, readDocument, extract = extractConversationBrief, extractSales = extractWebsiteSalesTurn, resolveLegacyMode = resolveLegacyWebsiteMode }) {
   messages = messages.filter(m => !m.businessUnitId || m.businessUnitId === 'web');
+  const knownPreference = historyContactIntent(messages, lead.sampleAgent?.contactPreference);
+  if (knownPreference === 'opt_out') throw error('El cliente pidió no continuar o no recibir mensajes. Revisa su solicitud antes de contactar de nuevo.');
+  if (knownPreference === 'human') {
+    const history = messages.map(message => ({ id: message.id || '', role: message.sender === 'lead' ? 'customer' : 'assistant', origin: message.origin || 'unknown',
+      text: String(message.transcription?.text || message.transcription || message.content || '[Archivo disponible en el chat]').slice(0, 2000), mediaType: message.mediaType || 'text', timestamp: millis(message.timestamp) }));
+    const incoming = messages.filter(message => message.sender === 'lead' && message.mediaType === 'image' && publicImageUrl(message.mediaUrl)).map(message => ({ url: message.mediaUrl, caption: message.content || '' }));
+    const images = mergeSampleImages(lead.sampleAgent?.brief || {}, lead.sampleAgent?.images || [], incoming).images;
+    return manualReactivationPreview({ lead, history, images, failedAudios: messages.filter(message => ['audio', 'audio_ptt', 'ptt'].includes(message.mediaType) && !message.transcription).length });
+  }
   if (!messages.some((m) => m.sender === 'lead')) {
     if (!hasUnreadWebsiteCampaign(lead)) throw error('No hay mensajes anteriores del cliente para retomar.', 400);
     if (lead.sampleAgent?.mode === WEBSITE_SALES_MODE || needsWebsiteSalesRouting(lead)) {
@@ -61,6 +79,12 @@ export async function buildReactivationPreview({ lead, messages, transcribe, ext
   let failedAudios = 0;
   for (const message of messages) {
     let text = String(message.content || '').slice(0, 2000);
+    if (isChatDocument(message) && readDocument) {
+      const enriched = await enrichChatDocument(message, { readDocument, leadId: lead.id || '', messageRef: message.ref });
+      message.documentAnalysis = enriched.documentAnalysis;
+      message.documentStatus = enriched.documentStatus;
+      text = enriched.documentText;
+    }
     if (message.sender === 'lead' && message.mediaType === 'image' && publicImageUrl(message.mediaUrl) && !images.some((image) => image.url === message.mediaUrl || image.sourceUrl === message.mediaUrl)) images.push({ url: message.mediaUrl, caption: text.slice(0, 300) });
     if (['audio', 'audio_ptt', 'ptt'].includes(message.mediaType)) {
       text = message.transcription?.text || message.transcription || '';
@@ -75,17 +99,20 @@ export async function buildReactivationPreview({ lead, messages, transcribe, ext
       } else if (!text) failedAudios++;
       if (!text) text = '[Audio sin transcribir: no inferir su contenido]';
     }
-    if (text || message.mediaType) history.push({ id: message.id || '', origin: message.origin || 'unknown', timestamp: millis(message.timestamp), role: message.sender === 'lead' ? 'customer' : 'assistant', text: String(text).slice(0, 2000), mediaType: message.mediaType || 'text' });
+    if (text || message.mediaType) history.push({ id: message.id || '', origin: message.origin || 'unknown', timestamp: millis(message.timestamp), role: message.sender === 'lead' ? 'customer' : 'assistant', text: String(text).slice(0, isChatDocument(message) ? 10000 : 2000), ...(message.documentStatus ? { documentStatus: message.documentStatus } : {}), mediaType: message.mediaType || 'text' });
   }
   const visualContext = mergeSampleImages(lead.sampleAgent?.brief || {}, lead.sampleAgent?.images || [], images);
   images = visualContext.images;
   const conversationContext = history.map(item => ({ ...item, role: item.role === 'customer' ? 'customer' : 'business', outsideAgent: item.origin === 'advisor' }));
+  const preference = historyContactIntent(history, lead.sampleAgent?.contactPreference);
+  if (preference === 'opt_out') throw error('El cliente pidió no continuar o no recibir mensajes. Revisa su solicitud antes de contactar de nuevo.');
+  if (preference === 'human') return manualReactivationPreview({ lead, history, images, failedAudios });
   const routedMode = lead.sampleAgent?.mode === WEBSITE_SALES_MODE ? WEBSITE_SALES_MODE
     : needsWebsiteSalesRouting(lead) ? await resolveLegacyMode({ history, conversationContext, text: '', reactivation: true }) : '';
   if (routedMode === WEBSITE_SALES_MODE) {
     const sales = recoverWebsiteSales(lead, history);
     const decision = await extractSales({ sales, history, conversationContext, text: '', reactivation: true, returningCampaign: returningCampaignReply });
-    if (decision.stop) throw error('El historial indica que no debemos reactivar este contacto.');
+    if (decision.stop) return manualReactivationPreview({ lead, history, images, failedAudios, reason: 'contact_intent_review' });
     if (decision.nextStep === 'accept_sample' && !decision.needsHuman && !returningCampaign
       && await resolveLegacyMode({ history, conversationContext, text: '', reactivation: true }) === 'sample_brief') {
       const acceptedSales = { ...sales, sampleOfferSent: true, sampleAccepted: true };
@@ -120,7 +147,7 @@ export async function buildReactivationPreview({ lead, messages, transcribe, ext
 
 async function buildBriefReactivationPreview({ lead, messages, extract, history, conversationContext, images, visualContext, routedMode, returningCampaign, failedAudios, acceptedSales, requireBriefConfirmation = false }) {
   const decision = await extract({ brief: visualContext.brief, images, history, conversationContext, audioOptions: [], message: { reactivation: true, returningCampaign, ...(acceptedSales ? { advisorSampleAccepted: true } : {}), briefReviewedByAdvisor: Boolean(lead.sampleAgent?.manualContextUpdatedAt), text: '', mediaType: 'reactivation' } });
-  if (decision.action === 'pause') throw error('El historial indica que no debemos reactivar este contacto.');
+  if (decision.action === 'pause') return manualReactivationPreview({ lead, history, images, failedAudios, reason: 'contact_intent_review' });
   if (decision.action === 'handoff') throw error('Este contacto requiere tu revisión antes de retomar la automatización.');
   const brief = normalizeConversationBrief(decision.brief, images);
   for (let index = 0; index < images.length; index++) if (!brief.images.some((image) => image.index === index)) brief.images.push({ index, role: 'unclassified', description: '' });
@@ -138,7 +165,7 @@ async function buildBriefReactivationPreview({ lead, messages, extract, history,
   return { ...(routedMode ? { mode: routedMode } : {}), ...(acceptedSales ? { sales: acceptedSales, seedSales: acceptedSales } : {}), ...(requireBriefConfirmation ? { requireBriefConfirmation: true } : {}), ...(silent ? { sendMode: 'silent' } : {}), brief, images, history: history.slice(-24), reply, status, failedAudios, videoCount: Math.min(2, messages.filter((m) => m.sender === 'lead' && m.mediaType === 'video').length) };
 }
 
-export function registerSampleReactivationRoutes(app, { db, readUser, transcribe, send, cancelSequences = async () => {}, extract, extractSales, resolveLegacyMode, generate, loadAudioOptions = async () => [], sendFlowAudio, onWelcomeSent = async () => {} }) {
+export function registerSampleReactivationRoutes(app, { db, readUser, transcribe, readDocument, send, cancelSequences = async () => {}, extract, extractSales, resolveLegacyMode, generate, loadAudioOptions = async () => [], sendFlowAudio, onWelcomeSent = async () => {} }) {
   const route = (path, handler) => app.post(path, async (req, res) => {
     try {
       const user = await readUser(req);
@@ -182,7 +209,7 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
       const transcripts = new Map(inbox.docs.map((doc) => [doc.data().mediaUrl, doc.data().transcription]));
       for (const message of messages) if (message.sender === 'lead' && !message.transcription && transcripts.get(message.mediaUrl)) message.transcription = transcripts.get(message.mediaUrl);
     }
-    const preview = await buildReactivationPreview({ lead, messages, transcribe, extract, extractSales, resolveLegacyMode });
+    const preview = await buildReactivationPreview({ lead, messages, transcribe, readDocument, extract, extractSales, resolveLegacyMode });
     const draft = ref.collection('sampleAgentReactivations').doc(randomUUID());
     await draft.set({ ...preview, source: reactivationSource(lead, messages), state: 'prepared', createdBy: user.uid, createdAt: new Date(), expiresAt: new Date(Date.now() + 30 * 60_000) });
     return { draftId: draft.id, ...preview, history: undefined };
@@ -203,12 +230,22 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
       assertReactivationAllowed(user, current);
       if (draft.state !== 'prepared') throw error('Este envío ya se intentó. Revisa el chat antes de volver a contactar.');
       if (millis(draft.expiresAt) < Date.now() || draft.source !== source || reactivationSource(current, messages) !== source) throw error('El chat cambió o la vista previa venció. Prepárala de nuevo.');
+      if (draft.manualOnly) {
+        tx.update(draftRef, { state: 'sent', sentAt: new Date(), manualOnly: true });
+        for (const doc of pending.docs) if (millis(doc.data().receivedAt) <= millis(draft.createdAt)) tx.update(doc.ref, { state: 'done', recoveredBy: draftRef.id });
+        tx.update(ref, { ...humanPreferencePatch({ reason: draft.reviewPending }), 'sampleAgent.version': owner, 'sampleAgent.leaseOwner': '', 'sampleAgent.leaseUntil': new Date(0) });
+        return draft;
+      }
       tx.update(draftRef, { state: 'sending', attemptedAt: new Date() });
       for (const doc of pending.docs) if (millis(doc.data().receivedAt) <= millis(draft.createdAt)) tx.update(doc.ref, { state: 'done', recoveredBy: draftRef.id });
       tx.update(ref, { sampleAgent: { ...current.sampleAgent, ...(draft.mode ? { mode: draft.mode } : {}), ...(draft.seedSales ? { sales: draft.seedSales } : {}), enabled: true, version: owner, status: draft.status, brief: draft.brief, images: draft.images, history: draft.history, confirmationHash: draft.status === 'awaiting_confirmation' ? sampleBriefHash(draft.brief) : '', deliveryPaused: false, error: '', leaseOwner: owner, leaseUntil: new Date(Date.now() + 5 * 60_000) } });
       return draft;
     });
     if (!preview) return { success: true, duplicate: true, sampleAgent: lead.sampleAgent };
+    if (preview.manualOnly) {
+      await cancelSequences(ref.id);
+      return { success: true, manualOnly: true, silent: true, generated: false, message: preview.reply, sampleAgent: (await ref.get()).data()?.sampleAgent };
+    }
     let generation = null;
     let reply = preview.reply;
     let welcomeAudio = false;
@@ -260,9 +297,16 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
       const work = (async () => {
         const { ref, lead } = await contact(leadId, user);
         if (lead.sampleAgent?.audioMomentsSent?.includes('welcome')) return { success: true, duplicate: true, welcomeAudio: true, sampleAgent: lead.sampleAgent };
+        const messages = await readReactivationMessages(ref);
+        const preference = historyContactIntent(messages, lead.sampleAgent?.contactPreference);
+        if (preference === 'opt_out') throw error('El cliente pidió no continuar o no recibir mensajes.');
+        if (preference === 'human') {
+          const preview = await prepare(leadId, user);
+          return deliver(leadId, preview.draftId, user);
+        }
         const welcome = (await loadAudioOptions()).find((audio) => audio.moment === 'welcome');
         if (!welcome || !sendFlowAudio) throw error('Graba y activa el audio en Audios del asistente → Bienvenida.', 400);
-        const messages = await readReactivationMessages(ref);
+
         const images = lead.sampleAgent?.images || [];
         const history = lead.sampleAgent?.history?.length ? lead.sampleAgent.history : messages.map((m) => ({ role: m.sender === 'lead' ? 'customer' : 'assistant', text: String(m.transcription?.text || m.transcription || m.content || '').slice(0, 2000), mediaType: m.mediaType || 'text' })).slice(-24);
         const draft = ref.collection('sampleAgentReactivations').doc(randomUUID());
