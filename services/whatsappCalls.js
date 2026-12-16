@@ -1,6 +1,7 @@
 import { Readable } from 'node:stream';
 import { WebSocketServer } from 'ws';
 import { createIncomingCallRegistry } from './whatsappIncomingCalls.js';
+import { callOutcome } from './whatsappCallOutcome.js';
 
 // One operator owns the audio bridge. Tokens travel in the first frame, never URLs.
 export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess, resolveTarget, loadVoip = () => import('baileys-voip'), loadRelay = () => import('node-datachannel'), enabled = () => process.env.WA_CALLS_ENABLED !== 'false', setupTimeoutMs = 45000, findCaller, saveCall, readCall, listCalls = async () => [] }) {
@@ -38,6 +39,8 @@ export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess,
   function connectClient(ws) {
     let authenticated = false, starting = false, closed = false, call, player, resource, receiver, timeout;
     let user;
+    let answeredAt = null, connectedAt = null;
+    const timing = () => ({ answeredAt, connectedAt, elapsedMs: answeredAt === null ? 0 : Math.max(0, Date.now() - answeredAt) });
     const send = value => { if (ws.readyState === 1) ws.send(JSON.stringify(value)); };
     const authTimer = setTimeout(() => ws.close(1008, 'Autenticación requerida'), 10000);
     authTimer.unref?.();
@@ -88,7 +91,7 @@ export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess,
         }
         if (command.type === 'hangup') {
           cleanup();
-          send({ type: 'state', status: 'ended' });
+          send({ type: 'state', status: 'ended', outcome: answeredAt === null ? 'cancelled' : 'completed', ...timing() });
           ws.close();
           return;
         }
@@ -134,9 +137,14 @@ export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess,
           player = api.createAudioPlayer();
           player.on('error', error => { send({ type: 'error', message: error.message }); cleanup(); ws.close(); });
           player.play(resource);
-          send({ type: 'state', status: 'offering' });
+          send({ type: 'state', status: command.type === 'accept' ? 'answering' : 'offering', ...timing() });
           // Also bound setup if the engine never returns a Call.
-          timeout = setTimeout(() => { send({ type: 'error', message: 'La llamada no respondió a tiempo.' }); cleanup(); ws.close(); }, setupTimeoutMs);
+          timeout = setTimeout(() => {
+            const noAnswer = answeredAt === null && call?.state.status === 'ringing';
+            send({ type: 'state', status: 'ended', outcome: noAnswer ? 'no_answer' : 'failed',
+              message: noAnswer ? 'El cliente no respondió a tiempo.' : 'No se pudo conectar el audio a tiempo.', ...timing() });
+            cleanup(); ws.close();
+          }, setupTimeoutMs);
           call = command.type === 'accept' ? await incoming.claim(String(command.callId || ''), user, 'accept') : await calls.place(jid);
           if (closed) { await call.hangup(); return; }
           call.subscribe(player);
@@ -151,9 +159,11 @@ export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess,
               if (ws.readyState === 1 && ws.bufferedAmount < 64000) ws.send(chunk, { binary: true });
             });
           };
-          attachReceiver();
           const state = () => {
-            send({ type: 'state', status: call.state.status, endReason: call.state.endReason });
+            if (['connecting', 'active'].includes(call.state.status) && answeredAt === null) answeredAt = Date.now();
+            if (call.state.status === 'active' && connectedAt === null) connectedAt = Date.now();
+            send({ type: 'state', status: call.state.status, endReason: call.state.endReason, ...timing(),
+              ...(call.state.status === 'ended' ? { outcome: callOutcome(call.state.endReason, answeredAt !== null) } : {}) });
             if (call.state.status === 'active') { clearTimeout(timeout); attachReceiver(); }
             if (call.state.status === 'ended') { cleanup(); ws.close(); }
           };

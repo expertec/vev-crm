@@ -2,12 +2,22 @@
 
 El chat de Next v2 incluye un botón para llamar al contacto seleccionado.
 El panel permite iniciar una llamada de voz, silenciar el micrófono y colgar.
+Incluye tonos locales de marcación, espera, conexión y finalización, con un
+control separado para silenciar esos tonos. Los sonidos no entran al flujo
+de audio enviado al cliente. El cronómetro empieza al recibir el estado
+`connecting` (respuesta confirmada), continúa durante `active` y conserva la
+duración final; el tiempo de espera se muestra por separado.
+Los resultados distinguen no contestó, ocupado, rechazo, cancelación y errores
+de conexión. Un final sin causa conocida se muestra como «terminó sin conectar»,
+sin afirmar que el cliente rechazó o ignoró la llamada.
 El proveedor de llamadas vive en la raíz autenticada y permanece montado al
 navegar entre secciones de administración y la vista `/movil`.
 
 Un aviso global muestra llamadas entrantes y permite abrir el panel para
-contestar o rechazarlas. El botón flotante «Llamadas» muestra las perdidas
+contestar o rechazarlas. El botón «Llamadas» del menú lateral muestra las perdidas
 nuevas, un historial reciente y accesos para abrir el chat o devolver la llamada.
+En `/movil` se encuentra en los encabezados de conversaciones y del chat;
+no se superpone a los controles del compositor.
 «Activar sonido y notificaciones» habilita el sonido y solicita el permiso del
 navegador mediante una acción explícita. Las notificaciones del sistema, cuando
 el navegador las permite, usan el service worker de la PWA y abren el historial.
@@ -56,6 +66,10 @@ rechazo, perdidas con el navegador desconectado, atención en otro dispositivo,
 reconciliación y persistencia tras reiniciar el almacén.
 
 Next v2 se valida con `npm run build` y ESLint sobre los componentes agregados.
+`node --test tests/call-feedback.test.mjs` en Next v2 comprueba el cronómetro,
+la separación de espera/conversación y el ciclo de vida de los tonos.
+Cuando el servidor de desarrollo está activo, la compilación de verificación
+se ejecuta en una copia temporal para no compartir `.next` con ese servidor.
 Las importaciones locales del motor VoIP y del relay nativo también se comprobaron.
 
 No se desplegó ni se hicieron llamadas reales. Antes de habilitarlo en producción

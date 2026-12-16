@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough, Readable } from 'node:stream';
 import { setImmediate as nextTick, setTimeout as delay } from 'node:timers/promises';
 import { createWhatsAppCaller } from '../services/whatsappCalls.js';
+import { callOutcome } from '../services/whatsappCallOutcome.js';
 
 class Client extends EventEmitter {
   readyState = 1; bufferedAmount = 0; frames = [];
@@ -110,7 +111,46 @@ test('an unanswered call is closed when setup times out', async () => {
   await delay(35);
   assert.equal(ws.readyState, 3);
   assert.ok(ws.frames.some(frame => /tiempo/.test(frame.message || '')));
+  assert.ok(ws.frames.some(frame => frame.status === 'ended' && frame.outcome === 'no_answer' && frame.elapsedMs === 0));
   assert.equal(h.stats().hangups, 1);
+});
+
+test('ringing is not reported as answered; connecting starts the elapsed time and hangup preserves it', async () => {
+  const h = fixture({ place: create => { const call = create(); call.state = { status: 'ringing' }; return call; } });
+  const ws = await h.client(); await ws.command({ type: 'place', leadId: 'mine' });
+  const ringing = ws.frames.find(frame => frame.status === 'ringing');
+  assert.equal(ringing.answeredAt, null); assert.equal(ringing.elapsedMs, 0);
+  h.calls[0].state = { status: 'connecting' }; h.calls[0].emit('stateChange');
+  const connecting = ws.frames.at(-1);
+  assert.ok(connecting.answeredAt); assert.equal(connecting.connectedAt, null);
+  h.calls[0].state = { status: 'active' }; h.calls[0].emit('stateChange');
+  assert.equal(ws.frames.at(-1).answeredAt, connecting.answeredAt);
+  assert.ok(ws.frames.at(-1).connectedAt);
+  await delay(5);
+  await ws.command({ type: 'hangup' });
+  assert.equal(ws.frames.at(-1).outcome, 'completed');
+  assert.ok(ws.frames.at(-1).elapsedMs > 0);
+});
+
+test('peer busy, rejection, timeouts and transport errors have distinct outcomes', () => {
+  for (const [reason, outcome] of [['busy', 'busy'], ['rejected', 'declined'], ['timeout', 'no_answer'], ['unknown', 'not_connected']]) {
+    assert.equal(callOutcome({ by: 'peer', reason }), outcome);
+  }
+  assert.equal(callOutcome({ by: 'peer' }), 'not_connected');
+  assert.equal(callOutcome({ by: 'peer' }, true), 'completed');
+  assert.equal(callOutcome({ by: 'connection' }, true), 'connection_lost');
+  assert.equal(callOutcome({ by: 'media', reason: 'timeout' }), 'failed');
+  assert.equal(callOutcome({ by: 'local' }), 'cancelled');
+});
+
+test('a remote rejection ends the browser call with its actual reason', async () => {
+  const h = fixture({ place: create => { const call = create(); call.state = { status: 'ringing' }; return call; } });
+  const ws = await h.client(); await ws.command({ type: 'place', leadId: 'mine' });
+  h.calls[0].state = { status: 'ended', endReason: { by: 'peer', reason: 'busy' } };
+  h.calls[0].emit('stateChange');
+  assert.equal(ws.frames.at(-1).outcome, 'busy');
+  assert.equal(ws.frames.at(-1).answeredAt, null);
+  assert.equal(ws.readyState, 3);
 });
 
 test('incoming call can be answered from the authenticated browser and uses the PCM bridge', async () => {

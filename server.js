@@ -3,6 +3,7 @@ import express from 'express';
 import { createServer } from 'node:http';
 import { registerWhatsAppCalls } from './services/whatsappCalls.js';
 import { createWhatsAppCallStore } from './services/whatsappCallStore.js';
+import { registerManualConversationRoute } from './services/manualConversation.js';
 import { registerBusinessUnitAudioRoutes } from './services/businessUnitAudios.js';
 import { createBusinessUnitStore, unitSessionId } from './services/businessUnits.js';
 import { createBusinessUnitAgent, interpretBusinessUnitTurn } from './services/businessUnitAgent.js';
@@ -5598,6 +5599,9 @@ const sampleConversationAgent = createSampleConversationAgent({
   loadAudioOptions: () => loadSampleFlowAudioOptions(db),
 });
 const businessUnitStore = createBusinessUnitStore({ db });
+registerManualConversationRoute(app, { db, resolveLead: resolveLeadByIdentity,
+  readUnit: id => businessUnitStore.get(id, { fresh: true }), canAccess: canGenerateAiSample,
+  readUser: req => readAiSampleUser(req, { admin, db }) });
 let businessUnitChannels;
 const businessUnitAgent = createBusinessUnitAgent({ readDocument: readChatDocument, db, store: businessUnitStore,
   interpret: createVenboDemoInterpreter({ fallback: interpretBusinessUnitTurn }),
