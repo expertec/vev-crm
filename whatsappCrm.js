@@ -11,6 +11,7 @@
 // duplicar (Baileys puede reemitir).
 
 import admin from 'firebase-admin';
+import { classifyWhatsAppMessage, getMessageTimestampMs, liveMessageMaxAgeMs } from './utils/whatsappInboundPolicy.js';
 import { db } from './firebaseAdmin.js';
 import { sendText as waSendText } from './whatsappSessionManager.js';
 import { getWhatsAppConfig, isWithinBusinessHours, findKeywordReply } from './whatsappConfig.js';
@@ -115,12 +116,13 @@ function leadRef(negocioId, contactId) {
  * Persiste un mensaje (entrante o saliente) y actualiza el lead.
  */
 async function persistMessage(negocioId, {
-  jid, contactId, messageId, direction, text, type, name, atMillis, defaultStage = 'nuevo',
+  jid, contactId, messageId, direction, text, type, name, atMillis, defaultStage = 'nuevo', recovery = false, placeholder = false,
 }) {
   const preview = previewFor(type, text);
   const at = admin.firestore.Timestamp.fromMillis(atMillis || Date.now());
 
   const ref = leadRef(negocioId, contactId);
+  const msgRef = ref.collection('mensajes').doc(String(messageId));
 
   // Lead (conversación): upsert. unreadCount solo sube en entrantes.
   const leadPatch = {
@@ -140,8 +142,16 @@ async function persistMessage(negocioId, {
 
   // Transacción: createdAt solo en la primera vez (no se pisa en cada mensaje).
   let isNew = false;
+  let duplicate = false;
   await db.runTransaction(async (tx) => {
+    const previous = (await tx.get(msgRef)).data();
+    if (previous && (!previous.recoveryPlaceholder || placeholder)) {
+      duplicate = true;
+      return;
+    }
+    duplicate = false;
     const snap = await tx.get(ref);
+    isNew = !snap.exists;
     const patch = { ...leadPatch };
     if (!snap.exists) {
       isNew = true;
@@ -149,21 +159,28 @@ async function persistMessage(negocioId, {
       patch.unreadCount = direction === 'in' ? 1 : 0; // valor inicial concreto
       patch.stage = defaultStage || 'nuevo'; // etapa de entrada del pipeline
     }
+    const current = snap.data() || {};
+    const lastMs = current.lastMessageAt?.toMillis?.() || 0;
+    if (lastMs > (atMillis || 0) && snap.exists) {
+      delete patch.lastMessage; delete patch.lastMessageAt; delete patch.lastDirection;
+    }
+    if (previous) delete patch.unreadCount;
+    if (recovery) {
+      const alreadyAnswered = current.lastDirection === 'out' && lastMs >= (atMillis || 0);
+      if (alreadyAnswered) delete patch.unreadCount;
+      if (direction === 'in' && !alreadyAnswered) {
+        patch.whatsappRecoveryNeedsReview = true;
+        patch.whatsappRecoveredAt = FieldValue.serverTimestamp();
+      }
+    }
     tx.set(ref, patch, { merge: true });
+    tx.set(msgRef, {
+      messageId: String(messageId), direction, text: text || '', type, at,
+      recoveredFromHistory: recovery, recoveryPlaceholder: placeholder, sourceTimestampMissing: !atMillis,
+      createdAt: FieldValue.serverTimestamp(),
+    });
   });
-
-  // Mensaje (idempotente por messageId).
-  const msgRef = ref.collection('mensajes').doc(String(messageId));
-  await msgRef.set({
-    messageId: String(messageId),
-    direction,
-    text: text || '',
-    type,
-    at,
-    createdAt: FieldValue.serverTimestamp(),
-  }, { merge: true });
-
-  return { isNew };
+  return { isNew, duplicate };
 }
 
 // Envía un mensaje automático y lo registra en la conversación (no bloqueante).
@@ -211,8 +228,11 @@ async function runAutomations(negocioId, { contactId, messageId, text, isNew }) 
  */
 export async function handleInbound(negocioId, payload) {
   const { messages, type } = payload || {};
-  if (!['notify', 'append'].includes(type || '')) return;
-  const list = Array.isArray(messages) ? messages : [];
+  const refNow = Date.now();
+  const maxAgeMs = liveMessageMaxAgeMs(process.env.WA_LIVE_MESSAGE_MAX_AGE_MS);
+  const list = (Array.isArray(messages) ? messages : []).filter(msg =>
+    classifyWhatsAppMessage(msg, type, { nowMs: refNow, maxAgeMs }).route !== 'ignore');
+  if (!list.length) return;
 
   // Etapa de entrada para leads nuevos = primera etapa del pipeline configurado.
   const config = await getCachedConfig(negocioId);
@@ -237,8 +257,11 @@ export async function handleInbound(negocioId, payload) {
       }
 
       const { text, type: contentType } = extractContent(msg.message);
+      const recovery = classifyWhatsAppMessage(msg, type, { nowMs: refNow, maxAgeMs }).route === 'recovery';
+      const placeholder = !msg.message || Object.keys(msg.message).length === 0;
+      if (recovery && contentType === 'other' && !placeholder) continue;
 
-      const { isNew } = await persistMessage(negocioId, {
+      const { isNew, duplicate } = await persistMessage(negocioId, {
         jid,
         contactId,
         messageId,
@@ -246,12 +269,13 @@ export async function handleInbound(negocioId, payload) {
         text,
         type: contentType,
         name: fromMe ? null : (msg.pushName || null),
-        atMillis: tsToMillis(msg.messageTimestamp),
+        atMillis: getMessageTimestampMs(msg),
+        recovery, placeholder,
         defaultStage: entryStage,
       });
 
       // Automatizaciones solo sobre mensajes ENTRANTES.
-      if (!fromMe) {
+      if (!fromMe && !duplicate && !recovery) {
         await runAutomations(negocioId, { contactId, messageId, text, isNew });
       }
     } catch (e) {

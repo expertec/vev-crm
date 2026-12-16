@@ -1,10 +1,13 @@
 import { Readable } from 'node:stream';
 import { WebSocketServer } from 'ws';
+import { createIncomingCallRegistry } from './whatsappIncomingCalls.js';
 
 // One operator owns the audio bridge. Tokens travel in the first frame, never URLs.
-export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess, resolveTarget, loadVoip = () => import('baileys-voip'), loadRelay = () => import('node-datachannel'), enabled = () => process.env.WA_CALLS_ENABLED !== 'false', setupTimeoutMs = 45000 }) {
+export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess, resolveTarget, loadVoip = () => import('baileys-voip'), loadRelay = () => import('node-datachannel'), enabled = () => process.env.WA_CALLS_ENABLED !== 'false', setupTimeoutMs = 45000, findCaller, saveCall, readCall, listCalls = async () => [] }) {
   let manager, managerSocket, owner = null;
   let pendingManager;
+  const incoming = createIncomingCallRegistry({ findCaller, saveCall, readCall, readLead, canAccess,
+    onError: error => console.error('[WA calls]', error?.message || error) });
   async function getManager() {
     if (!enabled()) throw Error('Las llamadas están desactivadas en este servidor.');
     const socket = getSocket();
@@ -19,6 +22,7 @@ export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess,
       await loadRelay();
       if (socket !== getSocket()) throw Error('La sesión de WhatsApp cambió. Intenta de nuevo.');
       manager = api.createCallManager(socket);
+      incoming.attach(manager);
       managerSocket = socket;
       return manager;
     })();
@@ -26,8 +30,9 @@ export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess,
   }
 
   async function capability() {
-    try { await getManager(); return { available: true }; }
-    catch (error) { return { available: false, reason: error.message }; }
+    await incoming.sweep();
+    try { await getManager(); incoming.availability(true); return { available: true }; }
+    catch (error) { incoming.availability(false, error.message); return { available: false, reason: error.message }; }
   }
 
   function connectClient(ws) {
@@ -39,6 +44,7 @@ export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess,
     const cleanup = () => {
       if (closed) return;
       closed = true;
+      incoming.unwatch(ws);
       clearTimeout(authTimer);
       clearTimeout(timeout);
       receiver?.destroy();
@@ -71,6 +77,15 @@ export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess,
           } finally { starting = false; }
           return;
         }
+        if (command.type === 'watch') {
+          await getManager();
+          if (!closed) { await incoming.watch(ws, user); send({ type: 'watching' }); }
+          return;
+        }
+        if (command.type === 'reject') {
+          await incoming.claim(String(command.callId || ''), user, 'reject');
+          return;
+        }
         if (command.type === 'hangup') {
           cleanup();
           send({ type: 'state', status: 'ended' });
@@ -78,17 +93,21 @@ export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess,
           return;
         }
         if (command.type === 'mute' && owner === ws) { call?.setMuted(Boolean(command.muted)); return; }
-        if (command.type !== 'place' || starting || call) return;
+        if (!['place', 'accept'].includes(command.type) || starting || call) return;
         if (owner) throw Error('Ya hay una llamada en curso.');
         const leadId = String(command.leadId || '');
-        if (!leadId || leadId.includes('/') || leadId.length > 200) throw Error('Lead inválido.');
+        if (command.type === 'place' && (!leadId || leadId.includes('/') || leadId.length > 200)) throw Error('Lead inválido.');
         // Reserve before awaits so two operators cannot dial at the same time.
         owner = ws;
         starting = true;
         try {
-          const lead = await readLead(leadId);
-          if (!lead || !canAccess(user, lead)) throw Error('No tienes acceso a este lead.');
-          const jid = await resolveTarget(leadId);
+          let jid;
+          if (command.type === 'place') {
+            const lead = await readLead(leadId);
+            if (!lead || !canAccess(user, lead)) throw Error('No tienes acceso a este lead.');
+            if (lead.activeBusinessUnitChannelId === 'dedicated') throw Error('Las llamadas del CRM están disponibles en el número principal.');
+            jid = await resolveTarget(leadId);
+          }
           const calls = await getManager();
           const api = await loadVoip();
           if (closed) return;
@@ -118,7 +137,7 @@ export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess,
           send({ type: 'state', status: 'offering' });
           // Also bound setup if the engine never returns a Call.
           timeout = setTimeout(() => { send({ type: 'error', message: 'La llamada no respondió a tiempo.' }); cleanup(); ws.close(); }, setupTimeoutMs);
-          call = await calls.place(jid);
+          call = command.type === 'accept' ? await incoming.claim(String(command.callId || ''), user, 'accept') : await calls.place(jid);
           if (closed) { await call.hangup(); return; }
           call.subscribe(player);
           let receiverPeer;
@@ -153,7 +172,19 @@ export function createWhatsAppCaller({ getSocket, readUser, readLead, canAccess,
     });
     return cleanup;
   }
-  return { capability, connectClient };
+  async function history(user) {
+    await incoming.sweep();
+    const records = await listCalls();
+    const permissions = new Map();
+    const allowed = await Promise.all(records.map(record => {
+      const key = record.leadId || '__unknown__';
+      if (!permissions.has(key)) permissions.set(key, incoming.visibleRecord(user, record));
+      return permissions.get(key);
+    }));
+    return records.filter((_record, index) => allowed[index]);
+  }
+  return { capability, connectClient, history };
+
 }
 
 export function registerWhatsAppCalls({ app, server, ...dependencies }) {
@@ -163,6 +194,19 @@ export function registerWhatsAppCalls({ app, server, ...dependencies }) {
     if (!user || user.active === false || !['admin', 'superadmin', 'salesagent'].includes(String(user.role).toLowerCase().replace(/_/g, ''))) return res.status(401).json({ error: 'Sin acceso.' });
     res.json(await caller.capability());
   });
+  app.get('/api/whatsapp/calls/history', async (req, res) => {
+    try {
+      const user = await dependencies.readUser(req);
+      if (!user || user.active === false || !['admin', 'superadmin', 'salesagent'].includes(String(user.role).toLowerCase().replace(/_/g, ''))) return res.status(401).json({ error: 'Sin acceso.' });
+      res.set('Cache-Control', 'no-store');
+      res.json({ calls: await caller.history(user) });
+    } catch (error) { res.status(500).json({ error: 'No se pudo cargar el historial de llamadas.' }); }
+  });
+  // Initialize without a browser and follow socket replacements after reconnecting.
+  const monitor = setInterval(() => { void caller.capability(); }, 2000);
+  monitor.unref?.();
+  void caller.capability();
+  server.once('close', () => clearInterval(monitor));
   const wss = new WebSocketServer({ noServer: true, maxPayload: 32768, perMessageDeflate: false });
   server.on('upgrade', (req, socket, head) => {
     if (req.url?.split('?')[0] !== '/api/whatsapp/calls/stream') return;

@@ -14,6 +14,7 @@ class Client extends EventEmitter {
 function fixture(options = {}) {
   let socket = {}, managers = 0, destroyed = 0, placed = [], hangups = 0, resource;
   const calls = [];
+  let currentManager;
   const createCall = () => {
     const call = new EventEmitter();
     Object.assign(call, {
@@ -32,7 +33,8 @@ function fixture(options = {}) {
     createAudioPlayer: () => Object.assign(new EventEmitter(), { play() {}, stop() {} }),
     createCallManager: () => {
       managers++;
-      return { destroy: async () => { destroyed++; }, place: async jid => { placed.push(jid); return options.place ? options.place(createCall) : createCall(); } };
+      currentManager = Object.assign(new EventEmitter(), { destroy: async () => { destroyed++; }, place: async jid => { placed.push(jid); return options.place ? options.place(createCall) : createCall(); } });
+      return currentManager;
     },
   };
   const caller = createWhatsAppCaller({
@@ -42,7 +44,11 @@ function fixture(options = {}) {
     ...options,
   });
   const client = async () => { const ws = new Client(); caller.connectClient(ws); await ws.command({ type: 'auth', token: 'valid' }); return ws; };
-  return { caller, client, calls, replaceSocket: () => { socket = {}; }, stats: () => ({ managers, destroyed, placed, hangups, resource }) };
+  return { caller, client, calls, ring: async () => {
+    await caller.capability();
+    currentManager.emit('incoming', { id: 'incoming-1', caller: '5218111111111@s.whatsapp.net', name: 'Cliente', accept: async () => createCall(), reject: async () => {} });
+    await nextTick();
+  }, missed: async () => { currentManager.emit('missed', 'incoming-1', 'remote', {}); await nextTick(); }, replaceSocket: () => { socket = {}; }, stats: () => ({ managers, destroyed, placed, hangups, resource }) };
 }
 
 test('requires authentication and checks ownership before dialing', async () => {
@@ -105,4 +111,40 @@ test('an unanswered call is closed when setup times out', async () => {
   assert.equal(ws.readyState, 3);
   assert.ok(ws.frames.some(frame => /tiempo/.test(frame.message || '')));
   assert.equal(h.stats().hangups, 1);
+});
+
+test('incoming call can be answered from the authenticated browser and uses the PCM bridge', async () => {
+  const records = new Map();
+  const h = fixture({ findCaller: async () => ({ id: 'mine', lead: { assignedTo: 'agent' } }),
+    saveCall: async record => records.set(record.id, structuredClone(record)) });
+  const watcher = await h.client(); await watcher.command({ type: 'watch' });
+  await h.ring();
+  assert.ok(watcher.frames.some(frame => frame.type === 'call_event' && frame.call.status === 'ringing'));
+  const audio = await h.client(); await audio.command({ type: 'accept', callId: 'incoming-1' });
+  assert.ok(audio.frames.some(frame => frame.status === 'active'));
+  assert.equal(records.get('incoming-1').status, 'answered');
+  assert.equal(h.stats().placed.length, 0);
+  await h.missed();
+  assert.equal(records.get('incoming-1').status, 'answered');
+  audio.close(); watcher.close();
+});
+
+test('missed calls are recorded without any connected browser', async () => {
+  const records = [];
+  const h = fixture({ saveCall: async record => records.push(structuredClone(record)) });
+  await h.ring(); await h.missed();
+  assert.equal(records.at(-1).status, 'missed');
+  assert.equal(records.at(-1).direction, 'incoming');
+});
+
+test('watch and history do not expose another agent’s calls', async () => {
+  const h = fixture({ findCaller: async () => ({ id: 'other', lead: { assignedTo: 'other' } }),
+    listCalls: async () => [{ id: 'mine-call', leadId: 'mine' }, { id: 'other-call', leadId: 'other' }, { id: 'unknown', leadId: null }] });
+  const ws = await h.client(); await ws.command({ type: 'watch' }); await h.ring();
+  assert.equal(ws.frames.filter(frame => frame.type === 'call_event').length, 0);
+  const history = await h.caller.history({ uid: 'agent', role: 'salesAgent' });
+  assert.deepEqual(history.map(call => call.id), ['mine-call']);
+  await ws.command({ type: 'accept', callId: 'incoming-1' });
+  assert.ok(ws.frames.some(frame => /acceso/.test(frame.message || '')));
+  assert.equal(h.calls.length, 0);
 });

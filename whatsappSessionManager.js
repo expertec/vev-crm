@@ -211,14 +211,16 @@ export async function connectSession(negocioId) {
 
     sock.ev.on('creds.update', saveCreds);
 
-    sock.ev.on('messages.upsert', async (payload) => {
+    const handleMessages = async (payload) => {
       if (!inboundHandler) return; // Fase 3 conecta el pipeline de leads por negocio
       try {
         await inboundHandler(id, { ...payload, sock });
       } catch (e) {
         console.error(`[WA-MT] inboundHandler negocio=${id} error:`, e?.message);
       }
-    });
+    };
+    sock.ev.on('messages.upsert', handleMessages);
+    sock.ev.on('messaging-history.set', ({ messages }) => handleMessages({ messages, type: 'append' }));
 
     return session;
   } catch (error) {

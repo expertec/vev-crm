@@ -2,6 +2,7 @@
 import express from 'express';
 import { createServer } from 'node:http';
 import { registerWhatsAppCalls } from './services/whatsappCalls.js';
+import { createWhatsAppCallStore } from './services/whatsappCallStore.js';
 import { registerBusinessUnitAudioRoutes } from './services/businessUnitAudios.js';
 import { createBusinessUnitStore, unitSessionId } from './services/businessUnits.js';
 import { createBusinessUnitAgent, interpretBusinessUnitTurn } from './services/businessUnitAgent.js';
@@ -10585,6 +10586,7 @@ app.post('/api/web/sample-create', async (req, res) => {
 const httpServer = createServer(app);
 registerWhatsAppCalls({
   app, server: httpServer, getSocket: getWhatsAppSock,
+  ...createWhatsAppCallStore(db),
   readUser: req => readAiSampleUser(req, { admin, db }),
   readLead: async id => (await db.collection('leads').doc(id).get()).data(),
   canAccess: canGenerateAiSample, resolveTarget: resolveLeadCallTarget,

@@ -1,7 +1,5 @@
 import { sharedUnitId } from './services/businessUnits.js';
-// whatsappService.js - VERSIÓN CORREGIDA
-// 🔧 FIX APLICADO: Listener procesa 'notify' y 'append' recientes con deduplicación por messageId
-// Según documentación oficial de Baileys: https://baileys.wiki/docs/socket/receiving-updates/
+// Live messages and history synchronization use separate processing rules.
 
 import {
   makeWASocket,
@@ -54,6 +52,8 @@ import { shouldBlockSequenceByLeadContext } from './utils/sequenceTriggerGuards.
 import { handleInboundLeadReply } from './services/hotLeadDetector.js';
 import { buildNewInboundLeadSalesBrainDefaults } from './services/salesBrain/index.js';
 import { getWhatsAppWebVersion } from './baileysVersion.js';
+import { createWhatsAppHistoryRecovery } from './services/whatsappHistoryRecovery.js';
+import { classifyWhatsAppMessage, liveMessageMaxAgeMs, resolveMetaAdInbound, hasPersistedWhatsAppMessage } from './utils/whatsappInboundPolicy.js';
 
 
 let latestQR = null;
@@ -253,10 +253,7 @@ const FORM_COMPLETED_BLOCKED_TRIGGERS = new Set([
   'leadwhatsapp',
   'webpromo',
 ]);
-const APPEND_MAX_AGE_MS_ENV = Number(process.env.WA_APPEND_MAX_AGE_MS);
-const APPEND_MAX_AGE_MS = Number.isFinite(APPEND_MAX_AGE_MS_ENV) && APPEND_MAX_AGE_MS_ENV >= 0
-  ? APPEND_MAX_AGE_MS_ENV
-  : 24 * 60 * 60 * 1000;
+const LIVE_MESSAGE_MAX_AGE_MS = liveMessageMaxAgeMs(process.env.WA_LIVE_MESSAGE_MAX_AGE_MS);
 const PROCESSED_MESSAGE_ID_TTL_MS = Number(process.env.WA_MSG_ID_TTL_MS) > 0
   ? Number(process.env.WA_MSG_ID_TTL_MS)
   : 6 * 60 * 60 * 1000;
@@ -267,7 +264,6 @@ const META_AUTO_REARM_MS = Number(process.env.WA_META_AUTO_REARM_MS) > 0
   ? Number(process.env.WA_META_AUTO_REARM_MS)
   : 2 * 60 * 60 * 1000;
 const processedInboundMessageIds = new Map();
-const ENABLE_LID_APPEND_META_FALLBACK = process.env.WA_LID_APPEND_META_FALLBACK !== '0';
 const ENABLE_META_NO_CONTENT_FALLBACK_SEQUENCE = process.env.WA_META_NO_CONTENT_FALLBACK_SEQUENCE !== '0';
 
 function firstName(n = '') {
@@ -333,6 +329,7 @@ async function mirrorProfilePhotoToStorage({
 }
 
 const persistLeadMessage = createConversationMessagePersister({ db, messageDocIdFromWaId });
+const recoverHistoryMessage = createWhatsAppHistoryRecovery({ db, messageDocIdFromWaId, normalizeMessageContent });
 
 function buildMessagePreview(msgData = {}) {
   const content = String(msgData?.content || '').trim();
@@ -497,20 +494,6 @@ function isSafePhoneForJidFallback(phone = '') {
   return /^\d{10}$/.test(digits) || /^52\d{10}$/.test(digits) || /^521\d{10}$/.test(digits);
 }
 
-function getMessageTimestampMs(msg) {
-  const raw = msg?.messageTimestamp;
-  if (!raw) return null;
-
-  let seconds = null;
-  if (typeof raw === 'number') seconds = raw;
-  else if (typeof raw === 'string') seconds = Number(raw);
-  else if (typeof raw?.toNumber === 'function') seconds = raw.toNumber();
-  else if (typeof raw === 'object' && typeof raw.low === 'number') seconds = raw.low;
-
-  if (!Number.isFinite(seconds) || seconds <= 0) return null;
-  return seconds > 1e12 ? seconds : seconds * 1000;
-}
-
 function getMessageDedupKey(msg) {
   const id = String(msg?.key?.id || '').trim();
   if (!id) return null;
@@ -564,13 +547,6 @@ function finalizeMessageProcessing(key, success = true, refNow = Date.now()) {
     return;
   }
   processedInboundMessageIds.delete(key);
-}
-
-function shouldProcessAppendMessage(msg, refNow = Date.now()) {
-  if (APPEND_MAX_AGE_MS === 0) return true; // 0 desactiva filtro por antigüedad
-  const tsMs = getMessageTimestampMs(msg);
-  if (!tsMs) return true; // si no viene timestamp, se procesa para no perder mensajes reales
-  return (refNow - tsMs) <= APPEND_MAX_AGE_MS;
 }
 
 // Normaliza a formato que WhatsApp acepta para MX:
@@ -723,23 +699,6 @@ function hasRecentMetaAutoSchedule(leadData, refDate = now()) {
   );
   if (!lastMs) return false;
   return (refMs - lastMs) < META_AUTO_REARM_MS;
-}
-
-function isLeadFromMetaAds(leadData) {
-  if (!leadData || typeof leadData !== 'object') return false;
-  const source = String(leadData.source || '').toLowerCase();
-  const campaign = String(leadData.campaign || '').toLowerCase();
-  const etiquetas = Array.isArray(leadData.etiquetas) ? leadData.etiquetas.map((e) => String(e).toLowerCase()) : [];
-  return source === 'meta_ads' || campaign === META_ADS_CAMPAIGN.toLowerCase() || etiquetas.includes('metaads');
-}
-
-function resolveMetaAdInbound({ baseDetected, leadData, isLidRemote, upsertType }) {
-  if (baseDetected) return { isMetaAd: true, reason: 'signal' };
-  if (isLeadFromMetaAds(leadData)) return { isMetaAd: true, reason: 'lead_context' };
-  if (ENABLE_LID_APPEND_META_FALLBACK && isLidRemote && (upsertType === 'append' || upsertType === 'notify')) {
-    return { isMetaAd: true, reason: `lid_${upsertType}_fallback` };
-  }
-  return { isMetaAd: false, reason: 'none' };
 }
 
 function cleanTextValue(value, max = 500) {
@@ -1343,35 +1302,14 @@ export async function connectToWhatsApp() {
     sock.ev.on('creds.update', saveCreds);
 
     /* -------------------- 🔧 FIX: recepción de mensajes -------------------- */
-    sock.ev.on('messages.upsert', async ({ messages, type }) => {
-      // ✅ CORRECCIÓN: Procesar notify + append + prepend recientes (con dedupe) según documentación oficial de Baileys
-      // https://baileys.wiki/docs/socket/receiving-updates/
-      // type === 'notify': mensajes NUEVOS entrantes (lo que necesitamos)
-      // type === 'append': puede incluir mensajes recientes tras reconexión
-      // type === 'prepend': historial sincronizado; filtrar por antigüedad para recuperar perdidos
-      if (!['notify', 'append', 'prepend'].includes(type || '')) {
-        console.log(`[WA] ⏭️ Ignorando mensajes tipo '${type || 'undefined'}' (solo notify/append/prepend)`);
-        return;
-      }
-
+    const handleMessagesUpsert = async ({ messages, type }) => {
       const incomingMessages = Array.isArray(messages) ? messages : [];
-      // Authentication codes never enter lead histories or business automations.
-      let messagesToProcess = incomingMessages.filter(message => !(message?.key?.fromMe
-        && /^MASMENUAUTH_[A-F0-9]{32}$/.test(message?.key?.id || '')));
-      if (messagesToProcess.length === 0) return;
-
-      if (type === 'append' || type === 'prepend') {
-        const refNow = Date.now();
-        messagesToProcess = messagesToProcess.filter((m) => shouldProcessAppendMessage(m, refNow));
-        const skippedByAge = incomingMessages.length - messagesToProcess.length;
-        if (skippedByAge > 0) {
-          console.log(`[WA] ⏭️ ${type}: ${skippedByAge} mensaje(s) descartados por antigüedad (> ${Math.round(APPEND_MAX_AGE_MS / 60000)} min)`);
-        }
-        if (messagesToProcess.length === 0) {
-          console.log(`[WA] ⏭️ ${type} sin mensajes recientes para procesar`);
-          return;
-        }
-      }
+      const refNow = Date.now();
+      const messagesToProcess = incomingMessages.filter(message => {
+        if (message?.key?.fromMe && /^MASMENUAUTH_[A-F0-9]{32}$/.test(message?.key?.id || '')) return false;
+        return classifyWhatsAppMessage(message, type, { nowMs: refNow, maxAgeMs: LIVE_MESSAGE_MAX_AGE_MS }).route !== 'ignore';
+      });
+      if (!messagesToProcess.length) return;
 
       // ✅ Log de debugging mejorado
       console.log(`[WA] 📩 Procesando ${messagesToProcess.length} mensaje(s) | tipo: ${type} | ${new Date().toISOString()}`);
@@ -1384,11 +1322,6 @@ export async function connectToWhatsApp() {
         }
         let messageHandledOk = true;
         try {
-          if (type === 'append' || type === 'prepend') {
-            const tsMs = getMessageTimestampMs(msg);
-            console.log(`[WA] ℹ️ ${type} aceptado: id=${msg?.key?.id || 'N/A'} ts=${tsMs ? new Date(tsMs).toISOString() : 'sin-timestamp'}`);
-          }
-
           // Validación de JID
           let rawJid = (msg?.key?.remoteJid || '').trim();
           const remoteJidAltRaw = msg?.key?.remoteJidAlt;
@@ -1420,11 +1353,11 @@ export async function connectToWhatsApp() {
             jidToUse = remoteJidAlt;
           }
 
-          // Manejar mensajes de Business API (@lid) que vienen de FB Ads
+          // Resolver el número real cuando WhatsApp usa direccionamiento @lid
           // Estos mensajes tienen el remitente real en senderPn o participant
           if (isLidRemote) {
             console.log(`\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
-            console.log(`[WA] 📱 MENSAJE DE FACEBOOK ADS DETECTADO (@lid)`);
+            console.log(`[WA] 📱 MENSAJE CON DIRECCIONAMIENTO @lid`);
             console.log(`━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`);
             console.log(`   🆔 Message ID: ${msg.key.id}`);
             console.log(`   📍 Remote JID original: ${rawJid || 'N/A'}`);
@@ -1542,6 +1475,26 @@ export async function connectToWhatsApp() {
           const leadRef = leadResolution?.leadRef || db.collection('leads').doc(leadId);
           let leadSnap = leadResolution?.leadSnap || await leadRef.get();
           let existingLeadData = leadSnap.exists ? (leadSnap.data() || {}) : null;
+          // Memory dedupe is lost on restart; check the canonical persisted history
+          // before changing lead state, unread counters, or invoking any handler.
+          if (await hasPersistedWhatsAppMessage(leadRef, messageDocIdFromWaId(msg?.key?.id))) {
+            console.log(`[WA] ⏭️ Mensaje ya persistido: lead=${leadId} id=${msg.key.id}`);
+            continue;
+          }
+          const decision = classifyWhatsAppMessage(msg, type, { nowMs: refNow, maxAgeMs: LIVE_MESSAGE_MAX_AGE_MS });
+          if (decision.route === 'recovery') {
+            const attribution = sender === 'lead' ? extractMetaAdAttribution(msg) : {};
+            const result = await recoverHistoryMessage({ leadRef, msg, baseLead: {
+              ...buildNewInboundLeadSalesBrainDefaults(),
+              telefono: normNum, nombre: msg.pushName || '', jid: jidResolved || finalJid,
+              resolvedJid: jidResolved || '', lidJid: lidJid || '', addressingMode,
+              needsJidResolution: !hasReachableTarget,
+              ...(attribution.isFromMetaAd ? { source: 'meta_ads', ...buildMetaAttributionPatch(attribution) } : {}),
+            } });
+            if (result.placeholder) messageHandledOk = false;
+            console.log(`[WA] Historial recuperado: lead=${leadId} id=${msg.key.id} motivo=${decision.reason}`, result);
+            continue;
+          }
           const aliasLeads = Array.isArray(leadResolution?.aliasLeads) ? leadResolution.aliasLeads : [];
           const allowUnsafeFromAliases = aliasLeads.some(
             (item) => item?.data?.allowUnsafeTarget === true
@@ -2030,88 +1983,7 @@ export async function connectToWhatsApp() {
               console.error('[WA] Error procesando #WebPromo:', webPromoErr?.message || webPromoErr);
             }
 
-            // Fallback: algunos inbounds de Meta Ads pueden llegar como fromMe con @lid.
-            // En ese caso aseguramos alta del lead y programación automática del trigger de Meta.
-            if (isLidRemote) {
-              try {
-                const metaAdAttributionAny = extractMetaAdAttribution(msg);
-                const adSignalAny = {
-                  isFromMetaAd: metaAdAttributionAny.isFromMetaAd,
-                  indicator: metaAdAttributionAny.indicator,
-                  path: metaAdAttributionAny.path,
-                };
-                const metaDecision = resolveMetaAdInbound({
-                  baseDetected: adSignalAny.isFromMetaAd,
-                  leadData: existingLeadData,
-                  isLidRemote,
-                  upsertType: type,
-                });
-
-                if (metaDecision.isMetaAd) {
-                  const cfgSnap = await db.collection('config').doc('appConfig').get();
-                  const cfg = cfgSnap.exists ? cfgSnap.data() : {};
-                  const fallbackMetaTrigger = cfg.defaultTriggerMetaAds || WEBPROMO_TRIGGER;
-                  const metaTriggerResult = await resolveMetaTriggerForInbound({
-                    attribution: metaAdAttributionAny,
-                    config: cfg,
-                    fallbackTrigger: fallbackMetaTrigger,
-                  });
-                  const trigger = metaTriggerResult.trigger || fallbackMetaTrigger;
-                  const metaAdRoute = metaTriggerResult.route;
-                  const inboundAt = now();
-
-                  const currentSnap = await leadRef.get();
-                  const current = currentSnap.exists ? (currentSnap.data() || {}) : {};
-                  const blockState = resolveSequenceBlockState(current, trigger, { isMetaAd: true });
-                  const blocked = blockState.blocked;
-                  const alreadyHas = hasSameTrigger(current.secuenciasActivas, trigger);
-                  const cooldown = hasRecentMetaAutoSchedule(current, inboundAt);
-                  if (blockState.overridden) {
-                    console.log(
-                      `[WA] ♻️ fromMe@lid override bloque suave (${blockState.reason}) para ${leadId}`
-                    );
-                  }
-
-                  if (!blocked && !alreadyHas && !cooldown && hasReachableTarget) {
-                    const programmed = await scheduleSequenceForLead(leadId, trigger, inboundAt);
-                    if (programmed > 0) {
-                      await leadRef.set(
-                        {
-                          source: 'meta_ads',
-                          campaign: metaAdAttributionAny.campaignId || metaAdAttributionAny.campaignName || META_ADS_CAMPAIGN,
-                          lastInboundFromAd: true,
-                          lastInboundAt: inboundAt,
-                          hasActiveSequences: true,
-                          estado: 'nuevo',
-                          etiquetas: FieldValue.arrayUnion(trigger, 'MetaAds'),
-                          lastMetaAutoScheduledAt: inboundAt,
-                          lastMetaSequenceAt: inboundAt,
-                          ...buildMetaAttributionPatch(metaAdAttributionAny, {
-                            trigger,
-                            route: metaAdRoute,
-                            inboundAt,
-                          }),
-                        },
-                        { merge: true }
-                      );
-                      console.log(
-                        `[WA] 🛟 fromMe@lid fallback → secuencia '${trigger}' programada para ${leadId}`
-                        + (metaAdRoute?.routeId ? ` route=${metaAdRoute.routeId}` : ' route=fallback')
-                      );
-                    } else {
-                      console.log(`[WA] ⏭️ fromMe@lid fallback sin programación para ${leadId}: schedule-omit`);
-                    }
-                  } else {
-                    console.log(
-                      `[WA] ⏭️ fromMe@lid fallback sin reprogramar para ${leadId}: blocked=${blocked}, reason=${blockState.reason}, alreadyHas=${alreadyHas}, cooldown=${cooldown}, reachable=${hasReachableTarget}`
-                    );
-                  }
-                }
-              } catch (fallbackErr) {
-                console.warn('[WA] fromMe@lid fallback error:', fallbackErr?.message || fallbackErr);
-              }
-            }
-
+            // Echoes from the account are not customer ad inquiries.
             console.log('[WA] (fromMe) Mensaje propio guardado →', leadId);
             continue;
           }
@@ -2514,7 +2386,9 @@ export async function connectToWhatsApp() {
           finalizeMessageProcessing(processingSlot.key, messageHandledOk);
         }
       }
-    });
+    };
+    sock.ev.on('messages.upsert', handleMessagesUpsert);
+    sock.ev.on('messaging-history.set', ({ messages }) => handleMessagesUpsert({ messages, type: 'append' }));
 
     return sock;
   } catch (error) {
