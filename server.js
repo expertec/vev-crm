@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { registerWhatsAppCalls } from './services/whatsappCalls.js';
 import { createWhatsAppCallStore } from './services/whatsappCallStore.js';
 import { registerManualConversationRoute } from './services/manualConversation.js';
+import { sendUploadedWhatsAppAudio } from './services/uploadedWhatsAppAudio.js';
 import { registerBusinessUnitAudioRoutes } from './services/businessUnitAudios.js';
 import { createBusinessUnitStore, unitSessionId } from './services/businessUnits.js';
 import { createBusinessUnitAgent, interpretBusinessUnitTurn } from './services/businessUnitAgent.js';
@@ -8237,7 +8238,8 @@ app.post(
         const mediaUrl = (await file.getSignedUrl({ action: 'read', expires: Date.now() + 365 * 86400000 }))[0];
         await maybeSendBusinessUnitMedia(req, leadId, { mediaType: 'audio', mediaUrl, ptt: finalPtt, mimeType: sourceMime });
       } else {
-      sentAudio = await asAdvisorMessage(() => sendAudioMessage(target, sourcePath, {
+      sentAudio = await asAdvisorMessage(() => sendUploadedWhatsAppAudio({
+        bucket: admin.storage().bucket(), send: sendAudioUrlToLead, target, sourcePath,
         ptt: finalPtt,
         forwarded: shouldForward,
         mimetype: sourceMime,
@@ -8265,7 +8267,8 @@ app.post(
         fs.unlinkSync(oggPath);
       } catch {}
 
-      return res.json({ success: true, waMessageId: sentAudio?.key?.id || '' });
+      return res.json({ success: true, waMessageId: sentAudio?.waMessageId || sentAudio?.key?.id || '',
+        ...(sentAudio?.mediaUrl ? { mediaUrl: sentAudio.mediaUrl } : {}) });
     } catch (error) {
       console.error('Error enviando audio:', error);
       try {

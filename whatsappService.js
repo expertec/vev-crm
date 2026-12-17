@@ -3216,6 +3216,7 @@ export async function sendAudioUrlToLead(phoneOrJid, audioUrl, {
   ptt = true,
   forwarded = false,
   mimetype = null,
+  audioSource = null,
 } = {}) {
   const safeUrl = String(audioUrl || '').trim();
   if (!safeUrl) throw new Error('Falta audioUrl');
@@ -3225,7 +3226,7 @@ export async function sendAudioUrlToLead(phoneOrJid, audioUrl, {
   assertBusinessUnitSender(leadData);
   if (!targetJid) throw new Error('No se pudo resolver JID de destino');
 
-  const sent = await sendAudioMessage(targetJid, { url: safeUrl }, {
+  const sent = await sendAudioMessage(targetJid, audioSource ?? { url: safeUrl }, {
     ptt,
     forwarded,
     mimetype,

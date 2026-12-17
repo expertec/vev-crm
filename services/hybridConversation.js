@@ -39,10 +39,14 @@ export function createConversationMessagePersister({ db, messageDocIdFromWaId })
     await db.runTransaction(async tx => {
       const previous = (await tx.get(ref)).data() || {};
       // Echoes preserve the recorded origin and never count as another intervention.
-      const origin = previous.origin || msgData.origin || (msgData.sender === 'business' ? currentMessageOrigin() : 'customer');
-      const manual = msgData.sender === 'business' && origin === 'advisor' && !previous.origin;
+      const confirmedOrigin = previous.origin && previous.origin !== 'history' ? previous.origin : null;
+      const origin = confirmedOrigin || msgData.origin || (msgData.sender === 'business' ? currentMessageOrigin() : 'customer');
+      const manual = msgData.sender === 'business' && origin === 'advisor' && !confirmedOrigin;
       const lead = manual ? (await tx.get(leadRef)).data() || {} : {};
-      tx.set(ref, { businessUnitId: previous.businessUnitId || businessUnitContext.getStore()?.businessUnitId || 'web', ...businessUnitContext.getStore(), ...msgData, origin, ...(previous.businessUnitId ? { businessUnitId: previous.businessUnitId } : {}), ...(waMessageId ? { waMessageId: String(waMessageId) } : {}) }, { merge: true });
+      const mediaPatch = String(msgData.mediaUrl || '').trim()
+        ? { mediaPending: false, recoveryPlaceholder: false }
+        : previous.mediaUrl ? { mediaUrl: previous.mediaUrl } : {};
+      tx.set(ref, { businessUnitId: previous.businessUnitId || businessUnitContext.getStore()?.businessUnitId || 'web', ...businessUnitContext.getStore(), ...msgData, ...mediaPatch, origin, ...(previous.businessUnitId ? { businessUnitId: previous.businessUnitId } : {}), ...(waMessageId ? { waMessageId: String(waMessageId) } : {}) }, { merge: true });
       const patch = manual ? advisorRevisionPatch(lead) : {};
       if (Object.keys(patch).length) tx.update(leadRef, patch);
     });
