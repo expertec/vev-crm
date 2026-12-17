@@ -31,7 +31,7 @@ export function hasUntranscribedAdvisorReply(context = []) {
     && last.text === '[Archivo sin transcripción; contenido desconocido]';
 }
 
-export function createConversationMessagePersister({ db, messageDocIdFromWaId }) {
+export function createConversationMessagePersister({ db, messageDocIdFromWaId, onPersisted }) {
   return async (leadRef, msgData, waMessageId = null) => {
     const messages = leadRef.collection('messages');
     const docId = messageDocIdFromWaId(waMessageId);
@@ -50,6 +50,7 @@ export function createConversationMessagePersister({ db, messageDocIdFromWaId })
       const patch = manual ? advisorRevisionPatch(lead) : {};
       if (Object.keys(patch).length) tx.update(leadRef, patch);
     });
+    await onPersisted?.({ leadRef, messageRef: ref, waMessageId, message: msgData });
     return ref.id;
   };
 }

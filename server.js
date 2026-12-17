@@ -8278,7 +8278,7 @@ app.post(
         fs.unlinkSync(oggPath);
       } catch {}
       return res
-        .status(500)
+        .status(error.status || 500)
         .json({ success: false, error: error.message });
     }
   }

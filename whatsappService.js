@@ -52,6 +52,9 @@ import { shouldBlockSequenceByLeadContext } from './utils/sequenceTriggerGuards.
 import { handleInboundLeadReply } from './services/hotLeadDetector.js';
 import { buildNewInboundLeadSalesBrainDefaults } from './services/salesBrain/index.js';
 import { getWhatsAppWebVersion } from './baileysVersion.js';
+import { verifyManualWhatsAppRecipient } from './services/whatsappRecipient.js';
+import { normalizeConversationPhone } from './services/manualConversation.js';
+import { createWhatsAppDeliveryTracker } from './services/whatsappDelivery.js';
 import { createWhatsAppHistoryRecovery } from './services/whatsappHistoryRecovery.js';
 import { classifyWhatsAppMessage, liveMessageMaxAgeMs, resolveMetaAdInbound, hasPersistedWhatsAppMessage } from './utils/whatsappInboundPolicy.js';
 
@@ -328,7 +331,8 @@ async function mirrorProfilePhotoToStorage({
   return url;
 }
 
-const persistLeadMessage = createConversationMessagePersister({ db, messageDocIdFromWaId });
+const deliveryTracker = createWhatsAppDeliveryTracker({ db });
+const persistLeadMessage = createConversationMessagePersister({ db, messageDocIdFromWaId, onPersisted: deliveryTracker.register });
 const recoverHistoryMessage = createWhatsAppHistoryRecovery({ db, messageDocIdFromWaId, normalizeMessageContent });
 
 function buildMessagePreview(msgData = {}) {
@@ -1214,6 +1218,7 @@ export async function connectToWhatsApp() {
     });
     const generation = ++socketGeneration;
     whatsappSock = sock;
+    deliveryTracker.attach(sock);
     attachWhatsAppPresence(sock, withWhatsAppPresence, { prepareAudio: createPresenceAudioPreparer() });
     let pairingRestartPending = false;
 
@@ -2710,6 +2715,19 @@ async function resolveLeadAndTarget(phoneOrJid) {
     }
   }
 
+  const manualContact = String(leadData?.source || '').toLowerCase() === 'manual'
+    || (Array.isArray(leadData?.etiquetas) && leadData.etiquetas.includes('CreadoManual'));
+  if (leadRef && manualContact) {
+    const phone = leadData.telefono || num;
+    const canonical = normalizeConversationPhone(phone).canonical;
+    if (leadData.whatsappRecipientJid !== targetJid || leadData.whatsappRecipientPhone !== canonical) {
+      targetJid = await verifyManualWhatsAppRecipient(assertConnectedWhatsAppSock(), phone);
+      const patch = { jid: targetJid, resolvedJid: targetJid, needsJidResolution: false,
+        whatsappRecipientJid: targetJid, whatsappRecipientPhone: canonical, whatsappRecipientVerifiedAt: now() };
+      await leadRef.set(patch, { merge: true });
+      leadData = { ...leadData, ...patch };
+    }
+  }
   return { leadId, targetJid, num, leadData, leadRef, provisionalLeadId };
 }
 

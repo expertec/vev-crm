@@ -40,7 +40,7 @@ export function createManualConversationService({ db, resolveLead, readUnit, can
       const at = now(), channelId = unit.id !== 'web' && unit.channel === 'dedicated' ? 'dedicated' : 'shared';
       tx.set(leadRef, {
         nombre, telefono: target.whatsapp, jid: target.jid, resolvedJid: target.jid,
-        needsJidResolution: false, estado: 'nuevo', source: 'manual', etiquetas: ['CreadoManual'],
+        needsJidResolution: true, estado: 'nuevo', source: 'manual', etiquetas: ['CreadoManual'],
         fecha_creacion: at, lastMessageAt: at, unreadCount: 0,
         createdBy: user.uid, assignedTo: user.uid, salesOwner: user.uid,
         activeBusinessUnitId: unit.id, activeBusinessUnitChannelId: channelId,
