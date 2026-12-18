@@ -1,3 +1,4 @@
+import { sharedUnitId } from './businessUnits.js';
 import { isChatDocument, enrichChatDocument } from './chatDocumentContext.js';
 import { historyContactIntent, humanPreferencePatch } from './contactPreference.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -33,9 +34,29 @@ export function hasDeliveredSample(lead) {
       || (/^\/[a-z0-9][a-z0-9-]*\/?$/i.test(url.pathname) && !/^\/(muestra|brief|form|formulario|gracias)\/?$/i.test(url.pathname));
   } catch { return false; }
 }
-export function assertReactivationAllowed(user, lead) {
+function manualCreationPause(lead, options = {}) {
+  const manual = lead.source === 'manual' || (lead.etiquetas || []).includes('CreadoManual');
+  // Legacy manual contacts did not record the reason for their initial pause.
+  const initialPause = lead.manualAutomationPending === true
+    || (lead.manualAutomationPending === undefined && !lead.sampleAgent?.version
+      && !lead.sampleAgent?.mode && !lead.sampleAgent?.reactivationId);
+  return options.allowManualActivation === true && manual && initialPause && lead.stopSequences === true;
+}
+
+export function assertReactivationAllowed(user, lead, options = {}) {
+  if (manualCreationPause(lead, options)) lead = { ...lead, stopSequences: false };
   if (!canGenerateAiSample(user, lead)) throw error('No tienes acceso a este contacto.', 403);
-  if (!agentCanReply({ ...lead, sampleAgent: { ...lead.sampleAgent, enabled: true } })) throw error('El contacto está bloqueado, canceló o está en atención humana.');
+  if (!agentCanReply({ ...lead, sampleAgent: { ...lead.sampleAgent, enabled: true } })) {
+    const reasons = [];
+    if (sharedUnitId(lead) !== 'web') reasons.push('el contacto está asignado a otra unidad de negocio');
+    if (lead.communicationOptOut) reasons.push('el contacto está marcado para no recibir comunicaciones');
+    if (lead.archived || lead.archivedAt || lead.isArchived) reasons.push('el contacto está archivado');
+    if (lead.humanControl || lead.salesBrainHumanControl) reasons.push('la atención humana está activada');
+    if (lead.stopSequences) reasons.push('el seguimiento automático está detenido');
+    const state = String(lead.estado || '').trim().toLowerCase();
+    if (['compro', 'cliente', 'no interesado'].includes(state)) reasons.push(`el estado del contacto es «${state}»`);
+    throw error(`No se puede activar el asistente: ${reasons.join('; ') || 'el contacto tiene un bloqueo activo'}.`);
+  }
   if (hasDeliveredSample(lead)) throw error('Este contacto ya recibió su muestra.');
   if (lead.sampleAgent?.status === 'generating' || millis(lead.sampleAgent?.leaseUntil) > Date.now()) throw error('El asistente está procesando este contacto. Espera a que termine.');
 }
@@ -173,12 +194,12 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
       await handler(req, res, user);
     } catch (err) { res.status(err.status || 500).json({ error: err.message || 'No se pudo retomar la conversación.' }); }
   });
-  const contact = async (leadId, user) => {
+  const contact = async (leadId, user, options = {}) => {
     if (typeof leadId !== 'string' || !leadId || leadId.includes('/')) throw error('Selecciona un contacto válido.', 400);
     const ref = db.collection('leads').doc(leadId);
     const snap = await ref.get();
     if (!snap.exists) throw error('Contacto no encontrado.', 404);
-    const lead = snap.data(); assertReactivationAllowed(user, lead);
+    const lead = snap.data(); assertReactivationAllowed(user, lead, options);
     return { ref, lead };
   };
   route('/api/crm/sample-agent/reactivation/candidates', async (req, res, user) => {
@@ -201,8 +222,8 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
     }
     res.json({ leads });
   });
-  const prepare = async (leadId, user) => {
-    const { ref, lead } = await contact(leadId, user);
+  const prepare = async (leadId, user, options = {}) => {
+    const { ref, lead } = await contact(leadId, user, options);
     const messages = await readReactivationMessages(ref);
     if (messages.some((m) => m.sender === 'lead' && ['audio', 'audio_ptt', 'ptt'].includes(m.mediaType) && !m.transcription)) {
       const inbox = await ref.collection('sampleAgentInbox').orderBy('receivedAt', 'desc').limit(80).get();
@@ -214,8 +235,8 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
     await draft.set({ ...preview, source: reactivationSource(lead, messages), state: 'prepared', createdBy: user.uid, createdAt: new Date(), expiresAt: new Date(Date.now() + 30 * 60_000) });
     return { draftId: draft.id, ...preview, history: undefined };
   };
-  const deliver = async (leadId, draftId, user, generateWhenReady = false) => {
-    const { ref, lead } = await contact(leadId, user);
+  const deliver = async (leadId, draftId, user, generateWhenReady = false, options = {}) => {
+    const { ref, lead } = await contact(leadId, user, options);
     if (!/^[a-f0-9-]{36}$/.test(draftId || '')) throw error('Prepara primero la vista previa.', 400);
     const draftRef = ref.collection('sampleAgentReactivations').doc(draftId);
     const messages = await readReactivationMessages(ref);
@@ -227,7 +248,7 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
       const draft = (await tx.get(draftRef)).data();
       if (!draft || draft.createdBy !== user.uid) throw error('Vista previa no encontrada.', 404);
       if (draft.state === 'sent') return null;
-      assertReactivationAllowed(user, current);
+      assertReactivationAllowed(user, current, options);
       if (draft.state !== 'prepared') throw error('Este envío ya se intentó. Revisa el chat antes de volver a contactar.');
       if (millis(draft.expiresAt) < Date.now() || draft.source !== source || reactivationSource(current, messages) !== source) throw error('El chat cambió o la vista previa venció. Prepárala de nuevo.');
       if (draft.manualOnly) {
@@ -238,7 +259,7 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
       }
       tx.update(draftRef, { state: 'sending', attemptedAt: new Date() });
       for (const doc of pending.docs) if (millis(doc.data().receivedAt) <= millis(draft.createdAt)) tx.update(doc.ref, { state: 'done', recoveredBy: draftRef.id });
-      tx.update(ref, { sampleAgent: { ...current.sampleAgent, ...(draft.mode ? { mode: draft.mode } : {}), ...(draft.seedSales ? { sales: draft.seedSales } : {}), enabled: true, version: owner, status: draft.status, brief: draft.brief, images: draft.images, history: draft.history, confirmationHash: draft.status === 'awaiting_confirmation' ? sampleBriefHash(draft.brief) : '', deliveryPaused: false, error: '', leaseOwner: owner, leaseUntil: new Date(Date.now() + 5 * 60_000) } });
+      tx.update(ref, { ...(manualCreationPause(current, options) ? { stopSequences: false, manualAutomationPending: false } : {}), sampleAgent: { ...current.sampleAgent, ...(draft.mode ? { mode: draft.mode } : {}), ...(draft.seedSales ? { sales: draft.seedSales } : {}), enabled: true, version: owner, status: draft.status, brief: draft.brief, images: draft.images, history: draft.history, confirmationHash: draft.status === 'awaiting_confirmation' ? sampleBriefHash(draft.brief) : '', deliveryPaused: false, error: '', leaseOwner: owner, leaseUntil: new Date(Date.now() + 5 * 60_000) } });
       return draft;
     });
     if (!preview) return { success: true, duplicate: true, sampleAgent: lead.sampleAgent };
@@ -295,14 +316,15 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
       const key = `${user.uid}:${leadId}`;
       if (activating.has(key)) return activating.get(key);
       const work = (async () => {
-        const { ref, lead } = await contact(leadId, user);
+        const options = { allowManualActivation: true };
+        const { ref, lead } = await contact(leadId, user, options);
         if (lead.sampleAgent?.audioMomentsSent?.includes('welcome')) return { success: true, duplicate: true, welcomeAudio: true, sampleAgent: lead.sampleAgent };
         const messages = await readReactivationMessages(ref);
         const preference = historyContactIntent(messages, lead.sampleAgent?.contactPreference);
         if (preference === 'opt_out') throw error('El cliente pidió no continuar o no recibir mensajes.');
         if (preference === 'human') {
-          const preview = await prepare(leadId, user);
-          return deliver(leadId, preview.draftId, user);
+          const preview = await prepare(leadId, user, options);
+          return deliver(leadId, preview.draftId, user, false, options);
         }
         const welcome = (await loadAudioOptions()).find((audio) => audio.moment === 'welcome');
         if (!welcome || !sendFlowAudio) throw error('Graba y activa el audio en Audios del asistente → Bienvenida.', 400);
@@ -311,7 +333,7 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
         const history = lead.sampleAgent?.history?.length ? lead.sampleAgent.history : messages.map((m) => ({ role: m.sender === 'lead' ? 'customer' : 'assistant', text: String(m.transcription?.text || m.transcription || m.content || '').slice(0, 2000), mediaType: m.mediaType || 'text' })).slice(-24);
         const draft = ref.collection('sampleAgentReactivations').doc(randomUUID());
         await draft.set({ brief: normalizeConversationBrief(lead.sampleAgent?.brief || {}, images), images, history, reply: welcome.script, status: 'collecting', sendMode: 'welcome', source: reactivationSource(lead, messages), state: 'prepared', createdBy: user.uid, createdAt: new Date(), expiresAt: new Date(Date.now() + 5 * 60_000) });
-        return deliver(leadId, draft.id, user);
+        return deliver(leadId, draft.id, user, false, options);
       })().finally(() => activating.delete(key));
       activating.set(key, work);
       return work;
@@ -320,8 +342,9 @@ export function registerSampleReactivationRoutes(app, { db, readUser, transcribe
       const key = `${user.uid}:${leadId}`;
       if (activating.has(key)) return activating.get(key);
       const work = (async () => {
-        const preview = await prepare(leadId, user);
-        return deliver(leadId, preview.draftId, user, generateWhenReady);
+        const options = { allowManualActivation: true };
+        const preview = await prepare(leadId, user, options);
+        return deliver(leadId, preview.draftId, user, generateWhenReady, options);
       })().finally(() => activating.delete(key));
       activating.set(key, work);
       return work;

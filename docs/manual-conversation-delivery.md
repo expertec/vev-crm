@@ -43,3 +43,31 @@ el destinatario. El error de archivo ausente es independiente del acuse de entre
 Validación local con Node 22: `tests/whatsappRecipient.test.js`,
 `tests/whatsappDelivery.test.js` y las regresiones de creación manual,
 persistencia de conversación, audios y recepción.
+
+
+## Activación explícita de contactos manuales
+
+Crear un contacto conserva `stopSequences: true` y el asistente apagado; ahora
+registra también `manualAutomationPending: true` para distinguir esa pausa inicial.
+Los botones «Activar y continuar ahora» e «Iniciar con bienvenida» pueden liberar
+esa pausa al activar el asistente. La liberación y activación se guardan en la
+misma transacción, después de preparar y validar la continuación. Si la
+preparación falla, el contacto conserva su pausa inicial.
+
+También se admiten los contactos manuales existentes con `source: manual` o
+etiqueta `CreadoManual`, sin versión, modo ni reactivación previa del asistente.
+No hace falta una migración. Al liberar la pausa se guarda
+`manualAutomationPending: false`; un bloqueo posterior no se confunde con la
+creación inicial. La operación conserva los mensajes, datos y contexto del
+contacto y cancela las secuencias antes de enviar la continuación.
+
+Esta excepción solo se aplica a la activación explícita desde esos botones.
+Las reactivaciones masivas conservan sus filtros. No libera solicitudes de no
+contacto, archivo, atención humana, estados comerciales cerrados, otra unidad
+ni restricciones de acceso. El historial se revisa antes del envío. Los errores
+ahora indican qué marca impide activar.
+
+Cambio exclusivo del backend; Next v2 usa los botones existentes. Validación
+local: creación manual, reactivación con historial, bienvenida sin historial,
+deduplicación, permisos y cambios a atención humana durante la preparación.
+No se desplegó ni se enviaron mensajes reales desde esta sesión.

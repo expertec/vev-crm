@@ -35,6 +35,7 @@ test('crea el contacto del asesor sin inventar mensajes ni activar automatizacio
   assert.equal(lead.assignedTo, user.uid); assert.equal(lead.salesOwner, user.uid);
   assert.equal(lead.source, 'manual'); assert.equal(lead.unreadCount, 0);
   assert.equal(lead.sampleAgent.enabled, false); assert.equal(lead.stopSequences, true);
+  assert.equal(lead.manualAutomationPending, true);
   assert.equal(lead.lastMessage, undefined); assert.equal(lead.lastInboundAt, undefined);
   assert.equal(h.rows().size, 1);
 });

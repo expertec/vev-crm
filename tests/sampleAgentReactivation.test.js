@@ -550,3 +550,111 @@ test('una campaña nueva no convierte el sí antiguo en una muestra nueva', asyn
   assert.equal(preview.mode, WEBSITE_SALES_MODE);
   assert.notEqual(preview.sales.sampleAccepted, true);
 });
+
+
+test('la activación distingue cada bloqueo y una pausa simple permite retomar', () => {
+  const cases = [
+    [{ humanControl: true }, /atención humana está activada/],
+    [{ salesBrainHumanControl: true }, /atención humana está activada/],
+    [{ stopSequences: true }, /seguimiento automático está detenido/],
+    [{ communicationOptOut: true }, /no recibir comunicaciones/],
+    [{ archivedAt: new Date() }, /está archivado/],
+    [{ estado: 'No interesado' }, /estado del contacto es «no interesado»/],
+    [{ estado: 'cliente' }, /estado del contacto es «cliente»/],
+    [{ activeBusinessUnitId: 'redes' }, /otra unidad de negocio/],
+  ];
+  for (const [lead, expected] of cases) {
+    assert.throws(() => assertReactivationAllowed(user, lead), err => err.status === 409 && expected.test(err.message));
+  }
+  assert.doesNotThrow(() => assertReactivationAllowed(user, { estado: 'nuevo', sampleAgent: { enabled: false, status: 'paused' } }));
+  assert.throws(() => assertReactivationAllowed(user, { humanControl: true, stopSequences: true }), err =>
+    /atención humana/.test(err.message) && /seguimiento automático/.test(err.message));
+});
+
+function pausedManualContact(h, pending) {
+  Object.assign(h.rows.get('leads/lead'), {
+    source: 'manual', etiquetas: ['CreadoManual'], stopSequences: true,
+    ...(pending !== undefined ? { manualAutomationPending: pending } : {}),
+    sampleAgent: { enabled: false, status: 'paused', brief: { companyName: 'Taller Norte' }, images: [] },
+  });
+}
+
+test('activar un contacto manual nuevo o anterior al cambio continúa su historial y libera solo la pausa inicial', async () => {
+  for (const [pending, source] of [[true, 'manual'], [undefined, 'manual'], [undefined, 'WhatsApp']]) {
+    const h = harness({ extract: async ({ brief, history }) => {
+      assert.equal(brief.companyName, 'Taller Norte');
+      assert.ok(history.some(item => item.text === 'Tengo un taller'));
+      return { brief: { ...brief, activity: 'Mecánica' }, action: 'ask', reply: '¿Qué servicios ofrece tu taller?' };
+    } });
+    pausedManualContact(h, pending);
+    h.rows.get('leads/lead').source = source;
+    const result = await h.service.activate('lead', user);
+    const lead = h.rows.get('leads/lead');
+    assert.equal(lead.stopSequences, false);
+    assert.equal(lead.manualAutomationPending, false);
+    assert.equal(result.sampleAgent.enabled, true);
+    assert.equal(result.sampleAgent.brief.companyName, 'Taller Norte');
+    assert.equal(h.rows.get('leads/lead/messages/1').content, 'Tengo un taller');
+    assert.equal(h.sends[0][1], '¿Qué servicios ofrece tu taller?');
+    assert.deepEqual(h.cancellations, ['lead']);
+    // A subsequent stop is no longer the initial manual-creation pause.
+    lead.stopSequences = true;
+    await assert.rejects(h.service.activate('lead', user), /seguimiento automático/);
+  }
+});
+
+test('la pausa de creación no se libera por preparar reactivaciones masivas ni por una preparación fallida', async () => {
+  const h = harness({ extract: async () => { throw Error('No se pudo preparar'); } });
+  pausedManualContact(h, true);
+  assert.equal((await h.call('preview', { leadId: 'lead' })).status, 409);
+  await assert.rejects(h.service.activate('lead', user), /No se pudo preparar/);
+  assert.equal(h.rows.get('leads/lead').stopSequences, true);
+  assert.equal(h.rows.get('leads/lead').manualAutomationPending, true);
+  assert.equal(h.sends.length, 0);
+});
+
+test('iniciar bienvenida también admite contactos manuales sin historial y no duplica el audio', async () => {
+  let audios = 0;
+  const h = harness({ loadAudioOptions: async () => [{ moment: 'welcome', script: 'Hola, soy Sergio.' }],
+    sendFlowAudio: async () => { audios++; return true; } });
+  pausedManualContact(h, true);
+  h.rows.delete('leads/lead/messages/1');
+  const result = await h.service.startWelcome('lead', user);
+  assert.equal(result.sampleAgent.enabled, true);
+  assert.equal(h.rows.get('leads/lead').stopSequences, false);
+  assert.equal(audios, 1);
+  assert.equal((await h.service.startWelcome('lead', user)).duplicate, true);
+  assert.equal(audios, 1);
+});
+
+test('la activación manual conserva bloqueos reales, permisos y solicitudes de no contacto', async () => {
+  for (const patch of [{ humanControl: true }, { salesBrainHumanControl: true }, { communicationOptOut: true },
+    { archived: true }, { estado: 'no interesado' }, { activeBusinessUnitId: 'redes' }]) {
+    const h = harness();
+    pausedManualContact(h, true);
+    Object.assign(h.rows.get('leads/lead'), patch);
+    await assert.rejects(h.service.activate('lead', user), err => err.status === 409);
+    assert.equal(h.rows.get('leads/lead').stopSequences, true);
+    assert.equal(h.sends.length, 0);
+  }
+  const h = harness();
+  pausedManualContact(h, true);
+  await assert.rejects(h.service.activate('lead', { uid: 'other', role: 'salesAgent' }), err => err.status === 403);
+  h.rows.get('leads/lead/messages/1').content = 'No me escribas';
+  await assert.rejects(h.service.activate('lead', user), /no recibir mensajes/);
+  await assert.rejects(h.service.startWelcome('lead', user), /no recibir mensajes/);
+  assert.equal(h.rows.get('leads/lead').stopSequences, true);
+  assert.equal(h.sends.length, 0);
+});
+
+test('un cambio a atención humana durante la preparación impide liberar la pausa inicial', async () => {
+  const h = harness({ extract: async ({ brief }) => {
+    h.rows.get('leads/lead').humanControl = true;
+    return { brief, action: 'ask', reply: '¿A qué te dedicas?' };
+  } });
+  pausedManualContact(h, true);
+  await assert.rejects(h.service.activate('lead', user), /atención humana/);
+  assert.equal(h.rows.get('leads/lead').stopSequences, true);
+  assert.equal(h.rows.get('leads/lead').sampleAgent.enabled, false);
+  assert.equal(h.sends.length, 0);
+});

@@ -46,7 +46,7 @@ export function createManualConversationService({ db, resolveLead, readUnit, can
         activeBusinessUnitId: unit.id, activeBusinessUnitChannelId: channelId,
         businessUnitIds: [unit.id], ...(channelId === 'shared' ? { sharedBusinessUnitId: unit.id } : {}),
         // Creating a chat does not send a welcome or activate sales automations.
-        hasActiveSequences: false, stopSequences: true, salesBrainMode: 'off',
+        hasActiveSequences: false, stopSequences: true, manualAutomationPending: true, salesBrainMode: 'off',
         sampleAgent: { enabled: false, status: 'paused', updatedAt: at },
       });
       if (unit.id !== 'web') tx.set(db.collection('BusinessUnitOpportunities').doc(opportunityId(leadRef.id, unit.id)), {
