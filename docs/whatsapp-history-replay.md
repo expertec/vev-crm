@@ -71,3 +71,45 @@ Como cambio de transporte, evaluar WhatsApp Business Platform Cloud API y webhoo
 oficiales, manteniendo deduplicación, almacenamiento antes del procesamiento y
 alertas. La migración necesita revisar compatibilidad del número, funciones y
 costos. Referencia: https://developers.facebook.com/documentation/business-messaging/whatsapp/about-the-platform
+
+
+## Leads sin primer mensaje (17 de diciembre)
+
+La recepción en vivo de un mensaje sin contenido descifrado creaba el lead sin
+crear un documento en `messages` ni vista previa. Esta ruta puede producir
+«Sin actividad reciente» y un chat vacío. Las capturas por sí solas no prueban
+que todos los casos tengan esa causa.
+
+Ahora se guarda primero un evento con `recoveryPlaceholder: true` y el aviso
+«Mensaje pendiente de descifrar». Los reintentos del mismo ID no incrementan
+el contador ni repiten el procesamiento de campaña. El contenido posterior
+reemplaza el aviso y quita la marca de pendiente, incluso cuando solo es texto.
+La recepción descifrada no incrementa otra vez los no leídos de ese evento.
+Esto no obliga a WhatsApp a entregar o descifrar un mensaje pendiente.
+
+Inventario de solo lectura, desde el servidor con sus credenciales:
+`node scripts/auditBlankLeads.js`. Recorre todos los leads canónicos y reporta
+contactos sin documentos de mensaje, pendientes de descifrar y conversaciones
+sin vista previa. Los contactos sin mensajes son candidatos para revisión:
+pueden incluir contactos creados manualmente. El reporte contiene nombres y
+teléfonos; conservarlo como información interna. No modifica datos ni envía mensajes.
+
+La corrección no completa retroactivamente mensajes cuyo contenido no está
+disponible y no se ha desplegado desde este entorno.
+
+
+### Bienvenida de contactos nuevos sin metadata
+
+El commit `3ce926d` del 16 de diciembre retiró la inferencia de Meta Ads por
+`@lid` y separó las sincronizaciones del flujo activo. La ruta anterior de
+bienvenida sin texto seguía exigiendo atribución publicitaria: un contacto nuevo
+sin metadata podía quedar con el agente apagado. Es una regresión posible,
+pendiente de correlacionar con los eventos reales de los contactos afectados.
+
+La entrada en vivo ahora usa la ruta web predeterminada configurada para saludar
+a un contacto nuevo aunque falten texto y metadata. No inventa atribución ni
+registra una conversión Meta por ese respaldo. Respeta la unidad, pausas, clientes,
+bajas y atención humana. Una ruta configurada para otro servicio no activa web.
+El ID de contexto permite reintentar la entrega al inbox sin crear otro agente;
+el inbox deduplica el evento para no repetir la bienvenida. Los eventos históricos
+siguen sin activar campañas. No se cambió la versión de Baileys.

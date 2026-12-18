@@ -90,3 +90,33 @@ test('una recuperación no sobrescribe mensajes existentes del CRM', async () =>
   assert.equal(s.read('leads/contact/messages/wa_old-1').content, 'Ya atendido');
   assert.equal(s.read('leads/contact').unreadCount, 0);
 });
+
+
+test('un primer mensaje en vivo sin descifrar deja historial visible y los reintentos no lo duplican', async () => {
+  const s = setup();
+  const recover = createWhatsAppHistoryRecovery({ db: s.db, messageDocIdFromWaId: id => `wa_${id}`,
+    normalizeMessageContent: content => content });
+  const input = { leadRef: s.leadRef, msg: message({ message: {} }), receivedAt, recoveredFromHistory: false };
+  await recover(input);
+  await recover(input);
+  const saved = s.read('leads/contact/messages/wa_old-1');
+  assert.equal(saved.content, 'Mensaje pendiente de descifrar');
+  assert.equal(saved.recoveryPlaceholder, true);
+  assert.equal(saved.recoveredFromHistory, false);
+  assert.equal(s.read('leads/contact').lastMessage, saved.content);
+  assert.equal(s.read('leads/contact').unreadCount, 1);
+  assert.equal(await hasPersistedWhatsAppMessage(s.leadRef, 'wa_old-1'), false);
+});
+
+test('el contenido en vivo reemplaza el pendiente y queda deduplicable tras reiniciar', async () => {
+  const { createConversationMessagePersister } = await import('../services/hybridConversation.js');
+  const s = setup();
+  await s.receive(message({ message: undefined }));
+  const persist = createConversationMessagePersister({ db: s.db, messageDocIdFromWaId: id => `wa_${id}` });
+  await persist(s.leadRef, { sender: 'lead', content: 'Quiero información', mediaType: 'text' }, 'old-1');
+  const saved = s.read('leads/contact/messages/wa_old-1');
+  assert.equal(saved.content, 'Quiero información');
+  assert.equal(saved.recoveryPlaceholder, false);
+  assert.equal(await hasPersistedWhatsAppMessage(s.leadRef, 'wa_old-1'), true);
+  assert.equal((await s.receive(message())).duplicate, true);
+});

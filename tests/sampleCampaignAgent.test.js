@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { isWebsiteCampaignTrigger, hasUnreadWebsiteCampaign } from '../utils/websiteCampaignContext.js';
-import { canAutoStartSampleAgent, isWebsiteInquiry } from '../services/sampleCampaignAgent.js';
+import { canAutoStartSampleAgent, canWelcomeUndecryptedWebsiteLead, isWebsiteInquiry } from '../services/sampleCampaignAgent.js';
 
 test('la plantilla de campaña inicia el agente sin pagar una clasificación adicional', async () => {
   for (const text of ['Hola, tengo un negocio y quiero información sobre la página web de $990 al año.', 'HOLA tengo un negocio y quiero informacion sobre la pagina web de $ 990 al año!']) {
@@ -65,4 +65,18 @@ test('una respuesta breve usa el contexto de la ruta web aunque no exista títul
     called = true; return { output_text: '{"intent":"website"}' };
   }), true);
   assert.equal(called, true);
+});
+
+
+test('un contacto nuevo sin texto ni metadata publicitaria inicia bienvenida por la ruta web configurada', () => {
+  assert.equal(canWelcomeUndecryptedWebsiteLead({ isNewLead: true, trigger: 'LeadWhatsapp' }), true);
+  assert.equal(canWelcomeUndecryptedWebsiteLead({ isNewLead: true, trigger: 'NuevoLeadWeb' }), true);
+  assert.equal(canWelcomeUndecryptedWebsiteLead({ isNewLead: false, trigger: 'LeadWhatsapp' }), false);
+  assert.equal(canWelcomeUndecryptedWebsiteLead({ isMetaAd: true, trigger: 'LeadWhatsapp' }), true);
+  assert.equal(canWelcomeUndecryptedWebsiteLead({ isNewLead: true, trigger: 'PlanRedes' }), false);
+  assert.equal(canWelcomeUndecryptedWebsiteLead({ isNewLead: true, trigger: 'LeadWhatsapp', enabled: false }), false);
+  for (const lead of [{ humanControl: true }, { communicationOptOut: true }, { estado: 'cliente' },
+    { activeBusinessUnitId: 'redes' }, { sampleAgent: { enabled: false } }, { queue: { status: 'claimed' } }]) {
+    assert.equal(canWelcomeUndecryptedWebsiteLead({ isNewLead: true, trigger: 'LeadWhatsapp', lead }), false);
+  }
 });

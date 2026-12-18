@@ -46,7 +46,10 @@ export function createConversationMessagePersister({ db, messageDocIdFromWaId, o
       const mediaPatch = String(msgData.mediaUrl || '').trim()
         ? { mediaPending: false, recoveryPlaceholder: false }
         : previous.mediaUrl ? { mediaUrl: previous.mediaUrl } : {};
-      tx.set(ref, { businessUnitId: previous.businessUnitId || businessUnitContext.getStore()?.businessUnitId || 'web', ...businessUnitContext.getStore(), ...msgData, ...mediaPatch, origin, ...(previous.businessUnitId ? { businessUnitId: previous.businessUnitId } : {}), ...(waMessageId ? { waMessageId: String(waMessageId) } : {}) }, { merge: true });
+      const placeholderPatch = previous.recoveryPlaceholder
+        && (String(msgData.content || '').trim() || String(msgData.mediaUrl || '').trim())
+        ? { recoveryPlaceholder: false } : {};
+      tx.set(ref, { businessUnitId: previous.businessUnitId || businessUnitContext.getStore()?.businessUnitId || 'web', ...businessUnitContext.getStore(), ...msgData, ...mediaPatch, ...placeholderPatch, origin, ...(previous.businessUnitId ? { businessUnitId: previous.businessUnitId } : {}), ...(waMessageId ? { waMessageId: String(waMessageId) } : {}) }, { merge: true });
       const patch = manual ? advisorRevisionPatch(lead) : {};
       if (Object.keys(patch).length) tx.update(leadRef, patch);
     });

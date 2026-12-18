@@ -10,6 +10,13 @@ export function canAutoStartSampleAgent(lead = {}) {
     && lead.queue?.status !== 'claimed';
 }
 
+// New contacts use the configured web entry route even when WhatsApp omits
+// both decrypted text and ad metadata. This does not assert Meta attribution.
+export function canWelcomeUndecryptedWebsiteLead({ lead = {}, isNewLead = false, isMetaAd = false, trigger = '', enabled = true } = {}) {
+  return enabled && (isNewLead || isMetaAd) && isWebsiteCampaignTrigger(trigger)
+    && canAutoStartSampleAgent(lead);
+}
+
 export async function isWebsiteInquiry({ text = '', campaign = null }, request = (resource, body) => requestSampleOpenAI(resource, body, { timeoutMs: 12000 })) {
   const normalized = String(text).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   if (normalized === 'hola tengo un negocio y quiero informacion sobre la pagina web de 990 al ano') return true;

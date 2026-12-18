@@ -1744,3 +1744,17 @@ test('pregunta de identidad sin asesor pausa sin respuesta y crea alerta pendien
   assert.equal(lead.sampleAgent.review.reason, 'ai_identity_question');
   assert.deepEqual(s.errors, []);
 });
+
+
+test('el contacto nuevo sin texto recibe la bienvenida y repetir su evento no vuelve a enviarla', async () => {
+  const s = setup(async () => assert.fail('No debe iniciar el brief antes de la bienvenida'), undefined, {
+    extractSales: async () => ({ reply: '' }),
+    loadAudioOptions: async () => [],
+  });
+  await s.leadRef.update({ 'sampleAgent.mode': WEBSITE_SALES_MODE, 'sampleAgent.source': 'campaign_context' });
+  await s.receive('', 'campaign-context:empty-first', { mediaType: 'campaign_context' });
+  await s.receive('', 'campaign-context:empty-first', { mediaType: 'campaign_context' });
+  assert.deepEqual(s.replies, [WEBSITE_WELCOME]);
+  assert.equal((await s.leadRef.get()).data().sampleAgent.enabled, true);
+  assert.deepEqual(s.errors, []);
+});

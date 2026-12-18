@@ -7,7 +7,7 @@ function millis(value) {
 
 // Imports received history without calling senders, agents or sequence queues.
 export function createWhatsAppHistoryRecovery({ db, messageDocIdFromWaId, normalizeMessageContent }) {
-  return async ({ leadRef, msg, baseLead = {}, receivedAt = new Date() }) => {
+  return async ({ leadRef, msg, baseLead = {}, receivedAt = new Date(), recoveredFromHistory = true }) => {
     const docId = messageDocIdFromWaId(msg?.key?.id);
     if (!docId) return { ignored: true };
     const inner = normalizeMessageContent(msg.message || {}) || {};
@@ -47,10 +47,11 @@ export function createWhatsAppHistoryRecovery({ db, messageDocIdFromWaId, normal
         } : {}),
       };
       tx.set(messageRef, {
-        sender, origin: sender === 'lead' ? 'customer' : 'history', content,
+        sender, origin: sender === 'lead' ? 'customer' : 'history',
+        content: placeholder ? 'Mensaje pendiente de descifrar' : content,
         mediaType: mediaType || (placeholder ? 'unknown' : 'text'), mediaUrl: null,
         ...(media ? { mediaPending: true, fileName: String(media.fileName || ''), mimeType: String(media.mimetype || '') } : {}),
-        timestamp, receivedAt, recoveredFromHistory: true, recoveryPlaceholder: placeholder,
+        timestamp, receivedAt, recoveredFromHistory, recoveryPlaceholder: placeholder,
         sourceTimestampMissing: !timestampMs, waMessageId: String(msg.key.id),
         businessUnitId: lead.activeBusinessUnitId || lead.businessUnitId || 'web',
       }, { merge: true });

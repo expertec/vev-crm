@@ -21,7 +21,7 @@ import { isWebsiteCampaignTrigger } from './utils/websiteCampaignContext.js';
 import { WEBSITE_SALES_MODE } from './services/websiteSalesConversation.js';
 import { createWhatsAppPresence, attachWhatsAppPresence } from './services/whatsappPresence.js';
 import { createPresenceAudioPreparer } from './services/whatsappAudioPresence.js';
-import { canAutoStartSampleAgent, isWebsiteInquiry } from './services/sampleCampaignAgent.js';
+import { canAutoStartSampleAgent, canWelcomeUndecryptedWebsiteLead, isWebsiteInquiry } from './services/sampleCampaignAgent.js';
 import { isLeadArchived, restoreArchivedLeadOnInbound } from './services/leadArchive.js';
 import { db } from './firebaseAdmin.js';
 import ffmpeg from 'fluent-ffmpeg';
@@ -56,7 +56,7 @@ import { verifyManualWhatsAppRecipient } from './services/whatsappRecipient.js';
 import { normalizeConversationPhone } from './services/manualConversation.js';
 import { createWhatsAppDeliveryTracker } from './services/whatsappDelivery.js';
 import { createWhatsAppHistoryRecovery } from './services/whatsappHistoryRecovery.js';
-import { classifyWhatsAppMessage, liveMessageMaxAgeMs, resolveMetaAdInbound, hasPersistedWhatsAppMessage } from './utils/whatsappInboundPolicy.js';
+import { classifyWhatsAppMessage, liveMessageMaxAgeMs, resolveMetaAdInbound } from './utils/whatsappInboundPolicy.js';
 
 
 let latestQR = null;
@@ -1482,7 +1482,12 @@ export async function connectToWhatsApp() {
           let existingLeadData = leadSnap.exists ? (leadSnap.data() || {}) : null;
           // Memory dedupe is lost on restart; check the canonical persisted history
           // before changing lead state, unread counters, or invoking any handler.
-          if (await hasPersistedWhatsAppMessage(leadRef, messageDocIdFromWaId(msg?.key?.id))) {
+          const persistedId = messageDocIdFromWaId(msg?.key?.id);
+          const previousMessage = persistedId
+            ? (await leadRef.collection('messages').doc(persistedId).get()).data()
+            : null;
+          const upgradingPlaceholder = previousMessage?.recoveryPlaceholder === true;
+          if (previousMessage && !upgradingPlaceholder) {
             console.log(`[WA] ⏭️ Mensaje ya persistido: lead=${leadId} id=${msg.key.id}`);
             continue;
           }
@@ -1570,6 +1575,19 @@ export async function connectToWhatsApp() {
           if (!msg.message || Object.keys(msg.message).length === 0) {
             console.warn(`[WA] ⚠️ Mensaje sin contenido desencriptado desde ${finalJid} - ID: ${msg.key.id}`);
 
+            // Persist the pending event before campaign processing can fail or return.
+            // Repeated encrypted deliveries must not increment unread or restart agents.
+            const pending = await recoverHistoryMessage({ leadRef, msg, recoveredFromHistory: false, baseLead: {
+              ...buildNewInboundLeadSalesBrainDefaults(),
+              telefono: normNum, nombre: msg.pushName || '', jid: jidResolved || finalJid,
+              resolvedJid: jidResolved || '', lidJid: lidJid || '', addressingMode,
+              needsJidResolution: !hasReachableTarget,
+            } });
+            if (pending.ignored) {
+              messageHandledOk = false;
+              continue;
+            }
+
             // Para mensajes con remitente válido, intentar crear el lead de todas formas
             if (finalJid) {
               console.log(`[WA] 🔄 Intentando crear/actualizar lead sin contenido de mensaje para ${finalJid}`);
@@ -1634,7 +1652,7 @@ export async function connectToWhatsApp() {
 
               const baseEtiquetas = [];
               if (shouldTreatAsMetaAdInbound) baseEtiquetas.push('MetaAds', detectedTrigger);
-              if (!msg.message) baseEtiquetas.push('MensajeNoDesencriptado');
+              baseEtiquetas.push('MensajeNoDesencriptado');
 
               // 🔧 CRÍTICO: Guardar ambos JID para futuras resoluciones
               const finalJidToPersist = jidResolved || finalJid;
@@ -1667,31 +1685,49 @@ export async function connectToWhatsApp() {
 
               // A web campaign can arrive before WhatsApp decrypts its first message.
               // Start with a system context event, never a fabricated customer message.
-              if (sender === 'lead' && sampleConversationHandler && cfg.sampleAgentCampaignEnabled !== false
-                && shouldTreatAsMetaAdInbound && isWebsiteCampaignTrigger(detectedTrigger)
-                && hasReachableTarget && canAutoStartSampleAgent(existingLeadData || {})) {
+              const welcomeInput = {
+                isNewLead: !leadSnap.exists || Boolean(upgradingPlaceholder && !existingLeadData?.sampleAgent),
+                isMetaAd: shouldTreatAsMetaAdInbound, trigger: detectedTrigger,
+                enabled: cfg.sampleAgentCampaignEnabled !== false,
+              };
+              const canRetryWelcome = (lead) => cfg.sampleAgentCampaignEnabled !== false
+                && lead?.sampleAgent?.enabled === true
+                && canAutoStartSampleAgent({ ...lead, sampleAgent: undefined })
+                && lead.sampleAgent.contextInboundMessageId === msg.key.id
+                && lead.sampleAgent.source === 'campaign_context';
+              if (sender === 'lead' && sampleConversationHandler && hasReachableTarget
+                && (canWelcomeUndecryptedWebsiteLead({ ...welcomeInput, lead: existingLeadData || {} })
+                  || canRetryWelcome(existingLeadData))) {
                 const started = await db.runTransaction(async (tx) => {
                   const currentSnap = await tx.get(leadRef);
                   const current = currentSnap.data() || {};
-                  if (!canAutoStartSampleAgent(current)) return false;
+                  if (canRetryWelcome(current)) return true;
+                  if (!canWelcomeUndecryptedWebsiteLead({ ...welcomeInput, lead: current })) return false;
                   tx.set(leadRef, {
                     ...(!currentSnap.exists ? { ...buildNewInboundLeadSalesBrainDefaults(), fecha_creacion: inboundAt, estado: 'nuevo', unreadCount: 1 } : {}),
                     ...leadPayload, nombre: current.nombre || leadPayload.nombre,
                     etiquetas: FieldValue.arrayUnion(...baseEtiquetas, 'MuestraChatIA'),
-                    sampleAgent: { enabled: true, mode: WEBSITE_SALES_MODE, sales: {}, version: randomUUID(), status: 'collecting', history: [], images: [], brief: {}, confirmationHash: '', source: 'campaign_context', updatedAt: inboundAt },
+                    sampleAgent: { enabled: true, mode: WEBSITE_SALES_MODE, sales: {}, version: randomUUID(), status: 'collecting', history: [], images: [], brief: {}, confirmationHash: '', source: 'campaign_context', contextInboundMessageId: msg.key.id, updatedAt: inboundAt },
                   }, { merge: true });
                   return true;
                 });
                 if (started) {
                   const contextId = `campaign-context:${msg.key.id}`;
-                  await persistLeadMessage(leadRef, { sender: 'system', content: '[sample-agent] Conversación de campaña web recibida; primer mensaje sin descifrar.', timestamp: inboundAt }, contextId);
+                  await persistLeadMessage(leadRef, { sender: 'system', content: shouldTreatAsMetaAdInbound
+                    ? '[sample-agent] Conversación de campaña web recibida; primer mensaje sin descifrar.'
+                    : '[sample-agent] Nuevo contacto recibido en la ruta web; primer mensaje sin descifrar.', timestamp: inboundAt }, contextId);
                   await cancelAllSequences(leadId);
-                  void trackWhatsappLeadConversionOnce({ leadId, leadPhone: normNum });
+                  if (shouldTreatAsMetaAdInbound) void trackWhatsappLeadConversionOnce({ leadId, leadPhone: normNum });
                   await sampleConversationHandler({ leadRef, message: { content: '', mediaType: 'campaign_context' }, messageId: contextId });
                   console.log('[sample-campaign] bienvenida iniciada desde contexto de campaña:', leadId);
                   messageHandledOk = false;
                   continue;
                 }
+              }
+
+              if (pending.duplicate) {
+                messageHandledOk = false;
+                continue;
               }
 
               if (!leadSnap.exists) {
@@ -1701,9 +1737,9 @@ export async function connectToWhatsApp() {
                   ...leadPayload,
                   fecha_creacion: inboundAt,
                   estado: 'nuevo',
-                  etiquetas: baseEtiquetas,
+                  etiquetas: FieldValue.arrayUnion(...baseEtiquetas),
                   unreadCount: 1,
-                });
+                }, { merge: true });
 
                 if (shouldTreatAsMetaAdInbound) {
                   const blocked = shouldBlockSequences({}, detectedTrigger);
@@ -1736,7 +1772,6 @@ export async function connectToWhatsApp() {
                 const current = { id: leadSnap.id, ...(existingLeadData || {}) };
                 const updatePayload = {
                   ...leadPayload,
-                  unreadCount: FieldValue.increment(1),
                 };
                 if (baseEtiquetas.length > 0) {
                   updatePayload.etiquetas = FieldValue.arrayUnion(...baseEtiquetas);
@@ -2007,7 +2042,7 @@ export async function connectToWhatsApp() {
           if (closingConversationHandler && existingLeadData?.closing) {
             const msgData = { ...parsedMsgData, sender, timestamp: now() };
             const messageId = await persistLeadMessage(leadRef, msgData, msg?.key?.id || null);
-            await leadRef.update(buildLeadLastMessagePatch(msgData, { incrementUnread: true }));
+            await leadRef.update(buildLeadLastMessagePatch(msgData, { incrementUnread: !upgradingPlaceholder }));
             await closingConversationHandler.receive({ leadRef, message: msgData, messageId });
             continue;
           }
@@ -2015,7 +2050,7 @@ export async function connectToWhatsApp() {
           if (sampleConversationHandler && existingLeadData?.sampleAgent?.enabled === true) {
             const msgData = { ...parsedMsgData, sender, timestamp: now() };
             const messageId = await persistLeadMessage(leadRef, msgData, msg?.key?.id || null);
-            await leadRef.update(buildLeadLastMessagePatch(msgData, { incrementUnread: true }));
+            await leadRef.update(buildLeadLastMessagePatch(msgData, { incrementUnread: !upgradingPlaceholder }));
             await sampleConversationHandler({ leadRef, message: msgData, messageId });
             continue;
           }
@@ -2115,7 +2150,7 @@ export async function connectToWhatsApp() {
             if (takeover) {
               const msgData = { ...parsedMsgData, sender, timestamp: inboundAt, ...(shouldTreatAsMetaAdInbound ? { metaAttribution: buildMetaAttributionPatch(metaAdAttribution, { trigger, route: metaAdRoute, inboundAt }).metaAttribution } : {}) };
               const messageId = await persistLeadMessage(leadRef, msgData, msg?.key?.id || null);
-              await leadRef.update(buildLeadLastMessagePatch(msgData, { incrementUnread: true }));
+              await leadRef.update(buildLeadLastMessagePatch(msgData, { incrementUnread: !upgradingPlaceholder }));
               if (shouldTreatAsMetaAdInbound) void trackWhatsappLeadConversionOnce({ leadId, leadPhone: normNum });
               await cancelAllSequences(leadId);
               await sampleConversationHandler({ leadRef, message: msgData, messageId });
@@ -2290,7 +2325,7 @@ export async function connectToWhatsApp() {
           };
           const persistedMessageId = await persistLeadMessage(leadRef, msgData, msg?.key?.id || null);
 
-          const upd = buildLeadLastMessagePatch(msgData, { incrementUnread: sender === 'lead' });
+          const upd = buildLeadLastMessagePatch(msgData, { incrementUnread: sender === 'lead' && !upgradingPlaceholder });
           await leadRef.update(upd);
 
           console.log('[WA] Guardado mensaje →', leadId, { mediaType, hasText: !!content, hasMedia: !!mediaUrl });
