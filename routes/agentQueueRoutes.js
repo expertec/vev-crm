@@ -1,4 +1,5 @@
 import express from 'express';
+import { loadFollowupBoard, saveBoardCommitment } from '../services/salesQueue/followupBoard.js';
 import { admin, db } from '../firebaseAdmin.js';
 import {
   assignLeadToAgent,
@@ -172,6 +173,50 @@ function sendError(res, error) {
 
 export function createAgentQueueRouter({ logger = console } = {}) {
   const router = express.Router();
+
+  router.use('/crm/followups', async (req, res, next) => {
+    const token = readBearer(req);
+    if (!token) return res.status(401).json({ error: 'Inicia sesión para consultar la cartera.' });
+    try {
+      const { uid } = await admin.auth().verifyIdToken(token);
+      const actor = await loadUserAccess(uid);
+      if (!actor.active || !['salesAgent', 'admin', 'superAdmin'].includes(actor.role)) return res.status(403).json({ error: 'Sin acceso a la cartera.' });
+      req.followupActor = { ...actor, uid };
+      res.set('Cache-Control', 'private, no-store');
+      return next();
+    } catch {
+      return res.status(401).json({ error: 'No se pudo verificar la sesión.' });
+    }
+  });
+
+  router.get('/crm/followups', async (req, res) => {
+    try {
+      const actor = req.followupActor;
+      const team = req.query.scope === 'team';
+      if (team && actor.role === 'salesAgent' && !actor.permissions.canViewAllLeads) assertForbidden();
+      return res.json(await loadFollowupBoard(db, actor.uid, team));
+    } catch (error) {
+      return sendError(res, error);
+    }
+  });
+
+  router.post('/crm/followups/:leadId', async (req, res) => {
+    const { action, reason, nextAt, expectedAt } = req.body || {};
+    const note = cleanText(reason, 500);
+    const date = typeof nextAt === 'string' && /(Z|[+-]\d{2}:\d{2})$/.test(nextAt) ? new Date(nextAt) : null;
+    if (!['schedule', 'complete'].includes(action) || !note || !Number.isSafeInteger(expectedAt) || expectedAt < 0
+      || (action === 'schedule' && !(date?.getTime() > Date.now())) || (action === 'complete' && !expectedAt)) {
+      return res.status(400).json({ error: 'Indica el motivo y una fecha futura válida para agendar.' });
+    }
+    try {
+      const actor = req.followupActor;
+      await saveBoardCommitment({ db, leadId: req.params.leadId, actor, action, date, note, expectedAt,
+        serverTimestamp: admin.firestore.FieldValue.serverTimestamp });
+      return res.json({ success: true });
+    } catch (error) {
+      return sendError(res, error);
+    }
+  });
 
   router.get('/crm/sales-agents', async (req, res) => {
     try {

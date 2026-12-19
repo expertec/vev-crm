@@ -1,3 +1,4 @@
+import { pendingPromiseAt, timeMs } from './services/salesQueue/followupTime.js';
 import { sharedUnitId } from './services/businessUnits.js';
 // queue.js
 import { reminderQueueAction, finishConversationReminder } from './services/conversationReminders.js';
@@ -1078,7 +1079,7 @@ export async function processQueue({ batchSize = 100, shard = null } = {}) {
 
       // obtener estado del lead (cacheado)
       let lead = leadCache.get(job.leadId);
-      if (!lead) {
+      if (!lead || job.source === 'agent-reminder' || job.jobType === 'ai_followup') {
         lead = await _getLead(job.leadId);
         leadCache.set(job.leadId, lead);
       }
@@ -1146,7 +1147,10 @@ export async function processQueue({ batchSize = 100, shard = null } = {}) {
         }
       }
 
-      if (job.source === 'agent-reminder') lead = await _getLead(job.leadId) || {};
+      if (job.jobType === 'ai_followup' && job.createdAt && timeMs(lead.lastInboundAt) > timeMs(job.createdAt)) {
+        await job.ref.update({ status: 'canceled', processedAt: FieldValue.serverTimestamp(), error: 'La conversación cambió desde la programación' });
+        continue;
+      }
       const reminderAction = reminderQueueAction(lead, job);
       if (reminderAction.cancel) {
         await job.ref.update({ status: 'canceled', processedAt: FieldValue.serverTimestamp() });
@@ -1349,6 +1353,11 @@ export async function processLeadSequences(leadId) {
 
     const data = { id: snap.id, ...(snap.data() || {}) };
     if (data.archived || data.isArchived || data.archivedAt) return { processed: 0, reason: 'archived' };
+    const commitment = pendingPromiseAt(data);
+    if (commitment > Date.now()) {
+      await leadRef.update({ nextSequenceRunAt: Timestamp.fromMillis(commitment) });
+      return { processed: 0, reason: 'agent_commitment' };
+    }
     let secuencias = normalizeSecuencias(data.secuenciasActivas);
     let sentSteps = { ...(data.sequenceSentSteps || {}) };
     let deliveredHistory = Array.isArray(data.sequenceDeliveredTriggers)

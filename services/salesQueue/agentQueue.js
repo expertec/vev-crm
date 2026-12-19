@@ -614,7 +614,10 @@ export async function registerAgentOutcome({
       patch['routing.status'] = ROUTING_STATUSES.AUTOMATION;
     }
 
-    tx.set(leadRef, patch, { merge: true });
+    if (safeOutcome !== 'followup' && lead.followUp.status === 'pending') {
+      patch.followUp = { status: 'completed', nextAt: null, reason: null };
+    }
+    tx.update(leadRef, patch);
     const activityRef = leadRef.collection('salesActivity').doc();
     tx.set(activityRef, {
       type: 'agent_outcome',

@@ -1,3 +1,4 @@
+import { pendingPromiseAt } from './followupTime.js';
 import { QUEUE_STATUSES, ROUTING_STATUSES } from './config.js';
 import { withLeadDefaults } from './leadDefaults.js';
 
@@ -52,6 +53,7 @@ export function canShowPersonalWork(lead = {}, agentUid = '') {
   const qualificationReady = safe.salesState?.qualification?.readyForSales === true
     || safe.salesState?.qualification?.qualificationStatus === 'ready_for_sales'
     || safe.salesState?.readyForSales === true;
+  if (pendingPromiseAt(safe) > Date.now() && !Number(safe.unreadCount)) return false;
   return owner === String(agentUid || '').trim()
     && (statuses.has(safe.queue.status) || routingReady || qualificationReady)
     && !isTerminalLead(safe);

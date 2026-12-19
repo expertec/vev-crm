@@ -1,4 +1,5 @@
 import { sharedUnitId } from './businessUnits.js';
+import { pendingPromiseAt } from './salesQueue/followupTime.js';
 import crypto from 'node:crypto';
 import dayjs from 'dayjs';
 import utc from 'dayjs/plugin/utc.js';
@@ -905,6 +906,7 @@ function evaluateLeadBase(lead = {}, {
   const nowMs = toMillis(now) || Date.now();
   const minSilenceMs = Math.max(1, Number(minSilenceHours || DEFAULT_MIN_SILENCE_HOURS)) * 60 * 60 * 1000;
 
+  if (pendingPromiseAt(lead) > nowMs) return { eligible: false, reason: 'agent_commitment', createdMs, lastActivityMs };
   if (!createdMs) return { eligible: false, reason: 'missing_created_at', createdMs, lastActivityMs };
   if (lead?.mergedInto) return { eligible: false, reason: 'merged_lead', createdMs, lastActivityMs };
   if (isLeadArchived(lead)) return { eligible: false, reason: 'archived', createdMs, lastActivityMs };
@@ -1144,6 +1146,7 @@ async function scheduleLeadJob(db, lead, plan, options = {}) {
       fromDate: String(campaign.fromDate || ''),
       toDate: String(campaign.toDate || ''),
       variationKey: plan.variationKey,
+      stageAtScheduling: resolveLeadStageKey(lead),
       contextKey: plan.contextKey,
     },
   });

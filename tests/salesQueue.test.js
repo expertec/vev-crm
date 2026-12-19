@@ -173,6 +173,7 @@ class MemoryDb {
           if (this.beforeTransactionGet) this.beforeTransactionGet(ref.id);
           return ref.get();
         },
+        update: (ref, patch) => this.applySet(ref.collectionName, ref.id, patch, { merge: true }),
         set: (ref, patch, options = {}) => this.applySet(ref.collectionName, ref.id, patch, options),
       };
       return callback(tx);

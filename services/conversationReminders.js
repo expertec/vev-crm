@@ -1,3 +1,4 @@
+import { pendingPromiseAt } from './salesQueue/followupTime.js';
 import { createHash } from 'node:crypto';
 import { DEFAULT_SAMPLE_MODEL, requestSampleOpenAI } from './aiSampleGenerator.js';
 
@@ -71,7 +72,8 @@ export async function saveConversationReminder({ db, leadRef, decision, key, gua
 
 export function reminderHoldUntil(lead, at = Date.now()) {
   if (lead.agentReminder?.awaitingDate) return new Date(at + 86400000);
-  return lead.agentReminder?.status === 'pending' && ms(lead.agentReminder.sendAt) > at ? new Date(ms(lead.agentReminder.sendAt)) : null;
+  const hold = Math.max(pendingPromiseAt(lead), lead.agentReminder?.status === 'pending' ? ms(lead.agentReminder.sendAt) : 0);
+  return hold > at ? new Date(hold) : null;
 }
 
 export function reminderQueueAction(lead, job, at = Date.now()) {
